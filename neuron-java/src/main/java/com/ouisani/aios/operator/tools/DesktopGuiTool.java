@@ -2,6 +2,7 @@ package com.ouisani.aios.operator.tools;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import com.ouisani.aios.core.tool.*;
 import com.ouisani.aios.operator.vision.VisionService;
 import com.ouisani.aios.user.bridge.rpa.HostRpaManager;
@@ -10,8 +11,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /**
  * 桌面 GUI 控制工具 — 双引擎降级策略。
@@ -42,6 +47,8 @@ public class DesktopGuiTool implements Tool<DesktopGuiTool.Input> {
     private final VisionService visionService;
     private final HostRpaManager rpa;
     private final SecurityToken token;
+    private final BooleanSupplier availability;
+    private final NativeProcessStarter accessibilityProcessStarter;
     private final ObjectMapper mapper = new ObjectMapper();
 
     /** Python 探针路径 */
@@ -51,9 +58,23 @@ public class DesktopGuiTool implements Tool<DesktopGuiTool.Input> {
     private static final int BRIDGE_TIMEOUT_SECONDS = 10;
 
     public DesktopGuiTool(VisionService visionService, SecurityToken token) {
+        this(visionService, token, HostRpaManager.getInstance(),
+                HostRpaManager.getInstance()::isAvailable, DesktopGuiTool::startNativeProcess);
+    }
+
+    /**
+     * Injectable boundary used by offline tests.  The production constructor
+     * still selects the real host RPA manager and native process starter.
+     */
+    DesktopGuiTool(VisionService visionService, SecurityToken token,
+                   HostRpaManager rpa, BooleanSupplier availability,
+                   NativeProcessStarter accessibilityProcessStarter) {
         this.visionService = visionService;
-        this.rpa = HostRpaManager.getInstance();
+        this.rpa = Objects.requireNonNull(rpa, "rpa");
         this.token = token;
+        this.availability = Objects.requireNonNull(availability, "availability");
+        this.accessibilityProcessStarter = Objects.requireNonNull(
+                accessibilityProcessStarter, "accessibilityProcessStarter");
     }
 
     @Override
@@ -128,7 +149,11 @@ public class DesktopGuiTool implements Tool<DesktopGuiTool.Input> {
 
     @Override
     public ToolOutput call(Input input, ToolContext context) {
-        if (!rpa.isAvailable()) {
+        if (context == null || context.governedExecutionToken() == null) {
+            log.warn("[DesktopGui] reason=governance_context_required");
+            return ToolOutput.fail("desktop_gui_requires_governed_executor");
+        }
+        if (!availability.getAsBoolean()) {
             return ToolOutput.fail("RPA subsystem not available — cannot control desktop");
         }
 
@@ -140,7 +165,13 @@ public class DesktopGuiTool implements Tool<DesktopGuiTool.Input> {
         // ════════════════════════════════════════════════════════════
         //  引擎一：OS 原生无障碍 API
         // ════════════════════════════════════════════════════════════
-        ElementLocation location = tryAccessibilityApi(appName, elementName);
+        ElementLocation location = tryAccessibilityApi(appName, elementName,
+                context.governedExecutionToken());
+        if ("governance".equals(location.method())) {
+            // A consumed marker is a governance failure, not an engine miss.
+            // Never fall through to VLM or a physical action after rejection.
+            return ToolOutput.fail("desktop_gui_governance_token_reused");
+        }
 
         // ════════════════════════════════════════════════════════════
         //  引擎二：VLM 视觉降级
@@ -164,13 +195,16 @@ public class DesktopGuiTool implements Tool<DesktopGuiTool.Input> {
     //  引擎一：OS 无障碍 API（Python 探针）
     // ───────────────────────────────────────────────────────────────
 
-    private ElementLocation tryAccessibilityApi(String appName, String elementName) {
+    private ElementLocation tryAccessibilityApi(String appName, String elementName,
+                                                GovernedExecutionToken executionToken) {
         try {
-            ProcessBuilder pb = new ProcessBuilder(
-                    "python3", BRIDGE_SCRIPT, "find", appName, elementName
-            );
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            if (!executionToken.consume()) {
+                log.warn("[DesktopGui] reason=governance_token_missing_or_reused");
+                return new ElementLocation(false, -1, -1, 0, 0,
+                        "governance token missing or reused", "governance");
+            }
+            Process process = accessibilityProcessStarter.start(
+                    List.of("python3", BRIDGE_SCRIPT, "find", appName, elementName));
 
             StringBuilder output = new StringBuilder();
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
@@ -219,6 +253,18 @@ public class DesktopGuiTool implements Tool<DesktopGuiTool.Input> {
             log.error("[DesktopGui] Python bridge failed: {}", e.getMessage());
             return new ElementLocation(false, -1, -1, 0, 0, e.getMessage(), "accessibility");
         }
+    }
+
+    /** The only native ProcessBuilder leaf for the accessibility probe. */
+    private static Process startNativeProcess(List<String> command) throws IOException {
+        ProcessBuilder process = new ProcessBuilder(command);
+        process.redirectErrorStream(true);
+        return process.start();
+    }
+
+    @FunctionalInterface
+    interface NativeProcessStarter {
+        Process start(List<String> command) throws IOException;
     }
 
     // ───────────────────────────────────────────────────────────────

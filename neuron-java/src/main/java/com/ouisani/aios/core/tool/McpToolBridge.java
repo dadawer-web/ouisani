@@ -2,13 +2,15 @@ package com.ouisani.aios.core.tool;
 
 import com.ouisani.aios.core.mcp.McpClientRegistry;
 import com.ouisani.aios.core.mcp.McpClientRegistry.McpToolDef;
+import com.ouisani.aios.core.mcp.GovernedMcpHttpTransport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * MCP 工具桥接器 — 发现 MCP 服务器工具并动态注册为带 I/O 契约的 Tool。
@@ -48,17 +50,63 @@ public class McpToolBridge {
     private static final Logger log = LoggerFactory.getLogger(McpToolBridge.class);
 
     private static final class Holder {
-        static final McpToolBridge INSTANCE = new McpToolBridge();
+        static final McpToolBridge INSTANCE = new McpToolBridge(
+                McpClientRegistry.instance(), ToolRegistry.instance());
     }
 
     public static McpToolBridge instance() {
         return Holder.INSTANCE;
     }
 
-    /** serverName → 已注册的工具全名集合（用于注销时查找） */
-    private final ConcurrentHashMap<String, Set<String>> registeredTools = new ConcurrentHashMap<>();
+    /** The registry is a discovery compatibility projection, never an authority. */
+    private final McpClientRegistry registry;
+    /** The legacy catalog receives only the currently active projection. */
+    private final ToolRegistry toolRegistry;
+    private final DynamicMcpToolProjection projection = new DynamicMcpToolProjection();
+    /** Fixed server → governed transport bindings; never resolved from the registry at call time. */
+    private volatile Map<String, GovernedMcpHttpTransport> governedTransports = Map.of();
 
-    private McpToolBridge() {}
+    private McpToolBridge() {
+        this(McpClientRegistry.instance(), ToolRegistry.instance());
+    }
+
+    /**
+     * Compose a bridge with explicit compatibility dependencies.  The public
+     * singleton uses the legacy instances, while tests/embedders can keep
+     * discovery state scoped without adding another global authority.
+     */
+    public McpToolBridge(McpClientRegistry registry, ToolRegistry toolRegistry) {
+        this.registry = Objects.requireNonNull(registry, "MCP registry must not be null");
+        this.toolRegistry = Objects.requireNonNull(toolRegistry, "Tool registry must not be null");
+    }
+
+    /**
+     * Compose the fixed governed transport bindings used by dynamic MCP
+     * tools.  The map is immutable after publication; an old caller that
+     * does not supply it cannot create an executable dynamic tool.
+     */
+    public synchronized void configureGovernedTransports(Map<String, GovernedMcpHttpTransport> bindings) {
+        if (bindings == null) {
+            throw new IllegalArgumentException("MCP ToolBridge bindings must not be null");
+        }
+        bindings.forEach((serverName, transport) -> {
+            if (serverName == null || serverName.isBlank()) {
+                throw new IllegalArgumentException("MCP ToolBridge server binding is invalid");
+            }
+            Objects.requireNonNull(transport, "MCP ToolBridge governed transport must not be null");
+        });
+        Map<String, GovernedMcpHttpTransport> replacement = Map.copyOf(bindings);
+        // Existing DynamicMcpTool instances capture their facade at
+        // construction.  Remove them before replacing or removing a binding;
+        // otherwise a reconfiguration could leave a stale executable tool in
+        // the global catalog even though the new map is empty.
+        for (String serverName : new ArrayList<>(projection.servers())) {
+            if (!Objects.equals(governedTransports.get(serverName), replacement.get(serverName))) {
+                unregisterServer(serverName);
+            }
+        }
+        governedTransports = replacement;
+    }
 
     /**
      * 发现并注册所有已连接 MCP 服务器的工具。
@@ -69,13 +117,21 @@ public class McpToolBridge {
      * @return 总共注册的工具数量
      */
     public int discoverAndRegisterAll() {
+        Set<String> currentServers = Set.copyOf(registry.serverNames());
+        for (String projectedServer : new ArrayList<>(projection.servers())) {
+            if (!currentServers.contains(projectedServer)
+                    || !governedTransports.containsKey(projectedServer)) {
+                unregisterServer(projectedServer);
+            }
+        }
+
         int total = 0;
-        for (String serverName : McpClientRegistry.instance().serverNames()) {
+        for (String serverName : currentServers) {
             total += discoverAndRegister(serverName);
         }
         if (total > 0) {
             log.info("[McpToolBridge] 共注册 {} 个 MCP 工具（跨 {} 个服务器）",
-                    total, registeredTools.size());
+                    total, projection.servers().size());
         }
         return total;
     }
@@ -86,10 +142,20 @@ public class McpToolBridge {
      * @param serverName MCP 服务器名
      * @return 注册的工具数量
      */
-    public int discoverAndRegister(String serverName) {
-        McpClientRegistry registry = McpClientRegistry.instance();
+    public synchronized int discoverAndRegister(String serverName) {
+        if (serverName == null || serverName.isBlank()) {
+            log.warn("[McpToolBridge] reason=MCP_TOOL_BRIDGE_SERVER_INVALID");
+            return 0;
+        }
+        GovernedMcpHttpTransport governedTransport = governedTransports.get(serverName);
+        if (governedTransport == null) {
+            unregisterServer(serverName);
+            log.warn("[McpToolBridge] reason=MCP_TOOL_BRIDGE_GOVERNED_BINDING_REQUIRED");
+            return 0;
+        }
 
         if (!registry.hasServer(serverName)) {
+            unregisterServer(serverName);
             log.warn("[McpToolBridge] 服务器 '{}' 未注册，跳过", serverName);
             return 0;
         }
@@ -99,25 +165,33 @@ public class McpToolBridge {
         try {
             var connOpt = registry.getConnection(serverName);
             if (connOpt.isEmpty()) {
+                unregisterServer(serverName);
                 log.warn("[McpToolBridge] 服务器 '{}' 无连接信息", serverName);
+                return 0;
+            }
+            if (connOpt.get().state() != McpClientRegistry.ConnectionState.CONNECTED) {
+                unregisterServer(serverName);
+                log.warn("[McpToolBridge] 服务器 '{}' 未处于 CONNECTED，跳过", serverName);
                 return 0;
             }
             tools = connOpt.get().tools();
         } catch (Exception e) {
+            unregisterServer(serverName);
             log.warn("[McpToolBridge] 获取服务器 '{}' 工具列表失败: {}", serverName, e.getMessage());
             return 0;
         }
 
         if (tools.isEmpty()) {
+            unregisterServer(serverName);
             log.debug("[McpToolBridge] 服务器 '{}' 无可用工具", serverName);
             return 0;
         }
 
-        // 先注销旧工具（避免重复注册）
+        // Replace the complete projection only after the canonical discovery
+        // metadata has been read successfully.
         unregisterServer(serverName);
 
-        Set<String> registered = ConcurrentHashMap.newKeySet();
-        int count = 0;
+        List<DynamicMcpTool> projected = new ArrayList<>();
 
         for (McpToolDef toolDef : tools) {
             try {
@@ -125,12 +199,17 @@ public class McpToolBridge {
                         serverName,
                         toolDef.name(),
                         toolDef.description(),
-                        toolDef.inputSchema()
+                        toolDef.inputSchema(),
+                        governedTransport
                 );
 
-                ToolRegistry.instance().register(tool);
-                registered.add(tool.name());
-                count++;
+                if (toolRegistry.get(tool.name()).isPresent()) {
+                    log.warn("[McpToolBridge] reason=MCP_DYNAMIC_TOOL_NAME_CONFLICT server={} tool={}",
+                            serverName, toolDef.name());
+                    continue;
+                }
+                toolRegistry.register(tool);
+                projected.add(tool);
 
                 log.debug("[McpToolBridge] 已注册 MCP 工具: {} (server={}, ports={})",
                         tool.name(), serverName, tool.inputPorts().size());
@@ -140,9 +219,9 @@ public class McpToolBridge {
             }
         }
 
-        registeredTools.put(serverName, registered);
-        log.info("[McpToolBridge] 服务器 '{}' 注册了 {} 个 MCP 工具", serverName, count);
-        return count;
+        projection.replace(serverName, projected);
+        log.info("[McpToolBridge] 服务器 '{}' 注册了 {} 个 MCP 工具", serverName, projected.size());
+        return projected.size();
     }
 
     /**
@@ -152,13 +231,13 @@ public class McpToolBridge {
      * @return 注销的工具数量
      */
     public int unregisterServer(String serverName) {
-        Set<String> tools = registeredTools.remove(serverName);
-        if (tools == null || tools.isEmpty()) {
+        Map<String, DynamicMcpTool> tools = projection.remove(serverName);
+        if (tools.isEmpty()) {
             return 0;
         }
 
-        for (String toolName : tools) {
-            ToolRegistry.instance().unregister(toolName);
+        for (Map.Entry<String, DynamicMcpTool> entry : tools.entrySet()) {
+            toolRegistry.unregisterIfSame(entry.getKey(), entry.getValue());
         }
 
         log.info("[McpToolBridge] 服务器 '{}' 的 {} 个工具已注销", serverName, tools.size());
@@ -169,7 +248,7 @@ public class McpToolBridge {
      * 注销所有已注册的 MCP 工具。
      */
     public void unregisterAll() {
-        List<String> servers = new ArrayList<>(registeredTools.keySet());
+        List<String> servers = new ArrayList<>(projection.servers());
         for (String server : servers) {
             unregisterServer(server);
         }
@@ -182,7 +261,7 @@ public class McpToolBridge {
      * @return 工具全名列表
      */
     public Set<String> getRegisteredToolNames(String serverName) {
-        return registeredTools.getOrDefault(serverName, Set.of());
+        return projection.toolNames(serverName);
     }
 
     /**
@@ -191,7 +270,7 @@ public class McpToolBridge {
      * @return 服务器名列表
      */
     public Set<String> getRegisteredServers() {
-        return Set.copyOf(registeredTools.keySet());
+        return projection.servers();
     }
 
     /**

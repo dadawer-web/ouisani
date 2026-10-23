@@ -122,6 +122,18 @@ public class SwapManager {
         }
     }
 
+    /** Discard an evicted swap page without materializing it. */
+    public boolean discard(String pageId) {
+        Path swapFile = pageRegistry.remove(pageId);
+        if (swapFile == null) return false;
+        try {
+            return Files.deleteIfExists(swapFile);
+        } catch (IOException e) {
+            log.warn("[SwapManager] discard failed: pageId={}, error={}", pageId, e.getMessage());
+            return false;
+        }
+    }
+
     /**
      * 从指针字符串中提取页面 ID。
      *

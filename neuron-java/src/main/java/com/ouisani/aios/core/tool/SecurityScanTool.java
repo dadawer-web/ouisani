@@ -3,11 +3,13 @@ package com.ouisani.aios.core.tool;
 import com.ouisani.aios.core.security.redteam.SecurityModule;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -45,6 +47,23 @@ public class SecurityScanTool implements Tool<SecurityScanTool.Input> {
     private static final int DEFAULT_TIMEOUT_SECONDS = 300;
     private static final int MAX_OUTPUT_LENGTH = 50000;
     private static final String CONTAINER_NAME = "aios_hackingtool";
+
+    private final ProcessStarter processStarter;
+
+    /** Production composition: the only ProcessBuilder leaf is below the governed tool boundary. */
+    public SecurityScanTool() {
+        this(SecurityScanTool::startDockerScanProcess);
+    }
+
+    /** Package-private deterministic seam; tests never start Docker or a host process. */
+    SecurityScanTool(ProcessStarter processStarter) {
+        this.processStarter = Objects.requireNonNull(processStarter, "processStarter");
+    }
+
+    @FunctionalInterface
+    interface ProcessStarter {
+        Process start(List<String> command) throws Exception;
+    }
 
     /**
      * 工具输入 — 大模型输出的安全扫描意图。
@@ -95,6 +114,14 @@ public class SecurityScanTool implements Tool<SecurityScanTool.Input> {
 
     @Override
     public ToolOutput call(Input input, ToolContext context) {
+        if (context == null || context.governedExecutionToken() == null
+                || !context.governedExecutionToken().consume()) {
+            // The Docker/process leaf is never a standalone tool call. The
+            // token is installed only after ActionGate and (when configured)
+            // the durable Action Ledger have accepted the action.
+            return ToolOutput.fail("security_scan_requires_governed_executor");
+        }
+
         // ── 1. 参数校验 ──
         if (input.module() == null || input.module().isBlank()) {
             return ToolOutput.fail("Module name is required. Available modules: " + SecurityModule.listAvailable());
@@ -132,21 +159,9 @@ public class SecurityScanTool implements Tool<SecurityScanTool.Input> {
         String command = module.renderCommand(params);
 
         // ── 4. 在 Docker 容器中执行 ──
-        String dockerExecCommand = String.format(
-                "docker exec %s bash -c '%s'",
-                CONTAINER_NAME,
-                command.replace("'", "'\\''")
-        );
-
         try {
-            ProcessBuilder pb = new ProcessBuilder(
-                    "docker", "exec", CONTAINER_NAME,
-                    "bash", "-c", command
-            );
-            pb.redirectErrorStream(true);
-            pb.environment().put("DEBIAN_FRONTEND", "noninteractive");
-
-            Process process = pb.start();
+            Process process = processStarter.start(List.of(
+                    "docker", "exec", CONTAINER_NAME, "bash", "-c", command));
 
             StringBuilder output = new StringBuilder();
             try (BufferedReader reader = new BufferedReader(
@@ -198,6 +213,19 @@ public class SecurityScanTool implements Tool<SecurityScanTool.Input> {
             return ToolOutput.fail("Security scan execution failed: " + e.getMessage()
                     + "\nEnsure the hackingtool container is running: docker start " + CONTAINER_NAME);
         }
+    }
+
+    /**
+     * The only native process creation point for this tool.  It is reachable
+     * only through {@link #call(Input, ToolContext)} after the opaque governed
+     * token has been consumed; the default product profile does not assemble
+     * this experimental scanner.
+     */
+    private static Process startDockerScanProcess(List<String> command) throws IOException {
+        ProcessBuilder process = new ProcessBuilder(command);
+        process.redirectErrorStream(true);
+        process.environment().put("DEBIAN_FRONTEND", "noninteractive");
+        return process.start();
     }
 
     @Override public boolean readOnly() { return false; }

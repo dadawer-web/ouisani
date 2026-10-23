@@ -30,11 +30,31 @@ public final class RecoveryAuthorizationManager {
     private static final RecoveryAuthorizationManager INSTANCE = new RecoveryAuthorizationManager();
 
     private final ConcurrentHashMap<String, RestoreBoundary> boundaries = new ConcurrentHashMap<>();
+    /** Whether restoring this manager should invalidate the process-wide delegation generation. */
+    private final boolean revokeDelegationTokensOnRestore;
 
-    private RecoveryAuthorizationManager() {}
+    private RecoveryAuthorizationManager() {
+        this(true);
+    }
+
+    private RecoveryAuthorizationManager(boolean revokeDelegationTokensOnRestore) {
+        this.revokeDelegationTokensOnRestore = revokeDelegationTokensOnRestore;
+    }
 
     public static RecoveryAuthorizationManager instance() {
         return INSTANCE;
+    }
+
+    /**
+     * Create an isolated recovery context for deterministic rehearsals.
+     *
+     * <p>The production singleton deliberately revokes the process-wide
+     * delegation generation on restore. A booth rehearsal must not invalidate
+     * unrelated live workflows in the same JVM, so this context keeps its
+     * boundary local while preserving the same denial/reauthorization rules.</p>
+     */
+    public static RecoveryAuthorizationManager isolatedForRehearsal() {
+        return new RecoveryAuthorizationManager(false);
     }
 
     /** A restore boundary and its current authorization state. */
@@ -45,9 +65,13 @@ public final class RecoveryAuthorizationManager {
     /** Register a successful restore and invalidate all pre-restore delegation tokens. */
     public RestoreBoundary markRestored(String workspaceId) {
         String scope = required(workspaceId, "workspaceId");
-        // A token issued before a restore must not survive the restore boundary.
-        DelegationToken.revokeAll();
-        DelegationGuard.clear();
+        // Production restores invalidate every pre-restore token. Isolated
+        // rehearsals keep that revocation local to the recovery boundary so
+        // they cannot disrupt unrelated workflows in the same JVM.
+        if (revokeDelegationTokensOnRestore) {
+            DelegationToken.revokeAll();
+            DelegationGuard.clear();
+        }
 
         RestoreBoundary boundary = new RestoreBoundary(
                 "restore_" + UUID.randomUUID(), scope, System.currentTimeMillis(),

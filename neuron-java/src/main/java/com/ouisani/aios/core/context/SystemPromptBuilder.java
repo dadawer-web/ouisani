@@ -4,12 +4,10 @@ import com.ouisani.aios.core.tool.ToolRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * 系统提示词构建器 — 对标 Claude Code 的 context.ts。
@@ -33,6 +31,17 @@ public class SystemPromptBuilder {
      * 构建完整的系统提示词。
      */
     public static String build(String workingDir, String extraContext) {
+        return build(workingDir, extraContext, NativeGitObservation::run);
+    }
+
+    /**
+     * Injectable read-only Git observation seam.  Production callers use the
+     * native starter above; tests can supply a deterministic observer without
+     * starting a process or turning prompt construction into a command runner.
+     */
+    static String build(String workingDir, String extraContext,
+                        GitCommandRunner gitCommandRunner) {
+        Objects.requireNonNull(gitCommandRunner, "gitCommandRunner");
         StringBuilder sb = new StringBuilder();
 
         // ── 1. 核心身份 ──
@@ -59,7 +68,7 @@ public class SystemPromptBuilder {
         }
 
         // ── 5. Git 状态 ──
-        String gitStatus = getGitStatus(workingDir);
+        String gitStatus = getGitStatus(workingDir, gitCommandRunner);
         if (gitStatus != null && !gitStatus.isEmpty()) {
             sb.append("## Git Status\n```\n").append(gitStatus).append("\n```\n\n");
         }
@@ -116,20 +125,27 @@ public class SystemPromptBuilder {
      * 获取 Git 状态 — 对标 getGitStatus()。
      */
     private static String getGitStatus(String workingDir) {
+        return getGitStatus(workingDir, NativeGitObservation::run);
+    }
+
+    private static String getGitStatus(String workingDir, GitCommandRunner gitCommandRunner) {
         try {
             StringBuilder result = new StringBuilder();
 
             // git branch
-            result.append(runGitCommand("git branch --show-current", workingDir)).append("\n");
+            result.append(gitCommandRunner.run(
+                    List.of("git", "branch", "--show-current"), workingDir)).append("\n");
 
             // git status
-            String status = runGitCommand("git status --short", workingDir);
+            String status = gitCommandRunner.run(
+                    List.of("git", "status", "--short"), workingDir);
             if (!status.isEmpty()) {
                 result.append(status).append("\n");
             }
 
             // git log
-            result.append(runGitCommand("git log --oneline -5", workingDir));
+            result.append(gitCommandRunner.run(
+                    List.of("git", "log", "--oneline", "-5"), workingDir));
 
             String output = result.toString().trim();
             return output.length() > MAX_GIT_STATUS_LENGTH
@@ -141,26 +157,8 @@ public class SystemPromptBuilder {
         }
     }
 
-    private static String runGitCommand(String command, String workingDir) {
-        try {
-            ProcessBuilder pb = new ProcessBuilder("bash", "-c", command);
-            pb.directory(new java.io.File(workingDir));
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
-
-            StringBuilder output = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    output.append(line).append("\n");
-                }
-            }
-            process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
-            process.destroyForcibly();
-            return output.toString().trim();
-        } catch (Exception e) {
-            return "";
-        }
+    @FunctionalInterface
+    interface GitCommandRunner {
+        String run(List<String> command, String workingDir);
     }
 }

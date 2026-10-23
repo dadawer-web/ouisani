@@ -1,6 +1,7 @@
 package com.ouisani.aios.vfs;
 
 import com.ouisani.aios.core.VfsNode;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import com.ouisani.aios.core.network.EventBus;
 import io.javalin.websocket.WsContext;
 import org.slf4j.Logger;
@@ -383,39 +384,45 @@ public non-sealed class RemoteDeviceMountNode implements VfsNode {
      * @return 数据是否成功发送或缓冲
      */
     @Override
+    @Deprecated
     public boolean write(String data) {
+        log.warn("[RemoteDevice] reason=governance_context_required operation=write deviceId={}", deviceId);
+        return false;
+    }
+
+    /**
+     * Send a remote frame only under a one-shot governed action.  Frames are
+     * never buffered for reconnect because an old authorization must not be
+     * replayed against a new transport session.
+     */
+    public boolean writeGoverned(String data, GovernedExecutionToken token) {
+        if (token == null || !token.consume()) {
+            log.warn("[RemoteDevice] reason=governed_token_missing_or_reused operation=write deviceId={}", deviceId);
+            return false;
+        }
+        return writeAfterGovernance(data);
+    }
+
+    private boolean writeAfterGovernance(String data) {
         if (permanentlyUnmounted) {
-            log.warn("[RemoteDevice] Write to unmounted device: deviceId={}", deviceId);
+            log.warn("[RemoteDevice] reason=device_permanently_unmounted operation=write deviceId={}", deviceId);
+            return false;
+        }
+
+        if (data == null || wsContext == null || !online) {
+            log.warn("[RemoteDevice] reason=device_offline operation=write deviceId={}", deviceId);
             return false;
         }
 
         lastActivityAt = System.currentTimeMillis();
 
-        // Try direct send if WS is connected
-        if (wsContext != null && online) {
-            try {
-                wsContext.send(data);
-                totalSent.incrementAndGet();
-                log.debug("[RemoteDevice] Agent→WS direct: deviceId={}, dataLen={}", deviceId, data.length());
-                return true;
-            } catch (Exception e) {
-                log.warn("[RemoteDevice] WS send failed, buffering: deviceId={}, error={}", deviceId, e.getMessage());
-                // Fall through to buffer
-            }
-        }
-
-        // Buffer for reconnection
         try {
-            if (!sendQueue.offer(data, 5, TimeUnit.SECONDS)) {
-                log.warn("[RemoteDevice] sendQueue full, dropping write: deviceId={}, dataLen={}",
-                        deviceId, data.length());
-                return false;
-            }
-            log.debug("[RemoteDevice] Agent→sendQueue: deviceId={}, dataLen={}, queueSize={}",
-                    deviceId, data.length(), sendQueue.size());
+            wsContext.send(data);
+            totalSent.incrementAndGet();
+            log.debug("[RemoteDevice] Agent→WS governed: deviceId={}, dataLen={}", deviceId, data.length());
             return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.warn("[RemoteDevice] reason=websocket_send_failed operation=write deviceId={}", deviceId);
             return false;
         }
     }
@@ -425,26 +432,7 @@ public non-sealed class RemoteDeviceMountNode implements VfsNode {
     // ════════════════════════════════════════════════════════════════
 
     private void drainSendQueue() {
-        if (wsContext == null) return;
-        String pending;
-        int drained = 0;
-        while ((pending = sendQueue.poll()) != null) {
-            try {
-                wsContext.send(pending);
-                totalSent.incrementAndGet();
-                drained++;
-            } catch (Exception e) {
-                log.warn("[RemoteDevice] Failed to drain sendQueue: deviceId={}", deviceId);
-                // Put it back and stop draining
-                try { sendQueue.put(pending); } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
-                break;
-            }
-        }
-        if (drained > 0) {
-            log.info("[RemoteDevice] Drained {} pending frames on reconnection: deviceId={}", drained, deviceId);
-        }
+        log.warn("[RemoteDevice] reason=governance_context_required operation=drain_send_queue deviceId={}", deviceId);
     }
 
     // ════════════════════════════════════════════════════════════════

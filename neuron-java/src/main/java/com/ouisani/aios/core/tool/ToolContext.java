@@ -2,6 +2,8 @@ package com.ouisani.aios.core.tool;
 
 import com.ouisani.aios.core.sandbox.BackendBase;
 import com.ouisani.aios.core.sandbox.LocalBackend;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
+import com.ouisani.aios.core.mcp.McpToolExecutionContext;
 
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -30,7 +32,10 @@ public record ToolContext(
         String tenantId,
         String teamId,
         String userId,
-        Set<String> roles
+        Set<String> roles,
+        ToolMessageContext messageContext,
+        McpToolExecutionContext mcpExecutionContext,
+        GovernedExecutionToken governedExecutionToken
 ) {
     public ToolContext {
         teamId = clean(teamId);
@@ -46,26 +51,68 @@ public record ToolContext(
      * {@code tenantId} 默认 null（legacy，不参与租户所有权校验）。
      */
     public ToolContext(String agentId, ToolSdk sdk, String workingDir) {
-        this(agentId, sdk, workingDir, null, null, null, null, Set.of());
+        this(agentId, sdk, workingDir, null, null, null, null, Set.of(), null, null, null);
     }
 
     /**
      * 向后兼容的 4 参构造器 — 承接现有 4 参调用点，{@code tenantId} 默认 null（legacy）。
      */
     public ToolContext(String agentId, ToolSdk sdk, String workingDir, BackendBase backend) {
-        this(agentId, sdk, workingDir, backend, null, null, null, Set.of());
+        this(agentId, sdk, workingDir, backend, null, null, null, Set.of(), null, null, null);
     }
 
     /** Source-compatible tenant-aware constructor. */
     public ToolContext(String agentId, ToolSdk sdk, String workingDir,
                        BackendBase backend, String tenantId) {
-        this(agentId, sdk, workingDir, backend, tenantId, null, null, Set.of());
+        this(agentId, sdk, workingDir, backend, tenantId, null, null, Set.of(), null, null, null);
     }
 
     /** Tenant/team-aware constructor for asset ACL resolution. */
     public ToolContext(String agentId, ToolSdk sdk, String workingDir,
                        BackendBase backend, String tenantId, String teamId) {
-        this(agentId, sdk, workingDir, backend, tenantId, teamId, null, Set.of());
+        this(agentId, sdk, workingDir, backend, tenantId, teamId, null, Set.of(), null, null, null);
+    }
+
+    /** Source-compatible constructor for callers that provide every legacy field. */
+    public ToolContext(String agentId, ToolSdk sdk, String workingDir,
+                       BackendBase backend, String tenantId, String teamId,
+                       String userId, Set<String> roles,
+                       ToolMessageContext messageContext,
+                       McpToolExecutionContext mcpExecutionContext) {
+        this(agentId, sdk, workingDir, backend, tenantId, teamId, userId, roles,
+                messageContext, mcpExecutionContext, null);
+    }
+
+    /**
+     * Create an equivalent context with an explicitly bound backend.  The
+     * action facade uses this to bind a governed VFS backend without changing
+     * the legacy constructor surface.
+     */
+    public ToolContext withBackend(BackendBase replacement) {
+        return new ToolContext(agentId, sdk, workingDir, replacement,
+                tenantId, teamId, userId, roles, messageContext, mcpExecutionContext,
+                governedExecutionToken);
+    }
+
+    /** Bind an explicit canonical message context without changing the other tool scope. */
+    public ToolContext withMessageContext(ToolMessageContext replacement) {
+        return new ToolContext(agentId, sdk, workingDir, backend,
+                tenantId, teamId, userId, roles, replacement, mcpExecutionContext,
+                governedExecutionToken);
+    }
+
+    /** Bind the canonical MCP caller context without changing the existing tool scope. */
+    public ToolContext withMcpExecutionContext(McpToolExecutionContext replacement) {
+        return new ToolContext(agentId, sdk, workingDir, backend,
+                tenantId, teamId, userId, roles, messageContext, replacement,
+                governedExecutionToken);
+    }
+
+    /** Binds the opaque marker created by {@code GovernedToolExecutor}. */
+    public ToolContext withGovernedExecutionToken(GovernedExecutionToken replacement) {
+        return new ToolContext(agentId, sdk, workingDir, backend,
+                tenantId, teamId, userId, roles, messageContext, mcpExecutionContext,
+                replacement);
     }
 
     /**

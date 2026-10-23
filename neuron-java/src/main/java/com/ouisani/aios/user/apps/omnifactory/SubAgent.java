@@ -1,9 +1,9 @@
 package com.ouisani.aios.user.apps.omnifactory;
 
 import com.ouisani.aios.core.ProcessPriority;
+import com.ouisani.aios.core.mcp.SubAgentSkillExecutionPort;
 import com.ouisani.aios.core.network.AiosEventSchema;
 import com.ouisani.aios.core.syscall.SyscallResponse;
-import com.ouisani.aios.core.tool.ToolRegistry;
 import com.ouisani.aios.user.sdk.AbstractAgent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -53,16 +53,41 @@ public class SubAgent extends AbstractAgent {
     private final String singleSkill;
 
     /**
+     * Request-scoped governed boundary for a single skill.  Legacy
+     * constructors intentionally receive a fail-closed port; a canonical
+     * WorkflowEngine context must inject the real implementation explicitly.
+     */
+    private final SubAgentSkillExecutionPort skillExecutor;
+
+    /**
      * Dify 风格构造函数：DAG 引擎按节点级调度时使用。
      *
      * @param node    要执行的 DAG 节点
      * @param context 工作流内存上下文
-     */
+    */
     public SubAgent(WorkflowNode node, WorkflowContext context) {
-        super("sub_" + node.instanceId(), ProcessPriority.NORMAL, 20000);
+        this(node, context, "sub_" + node.instanceId(),
+                SubAgentSkillExecutionPort.failClosed());
+    }
+
+    /** Canonical Run identity used by the WorkflowEngine compatibility leaf. */
+    public SubAgent(WorkflowNode node, WorkflowContext context, String agentId) {
+        this(node, context, agentId, SubAgentSkillExecutionPort.failClosed());
+    }
+
+    /**
+     * Canonical constructor.  The port is bound to the current Run/node's
+     * Action, Delegation and Evidence context by the caller; it is never
+     * resolved from a global MCP registry.
+     */
+    public SubAgent(WorkflowNode node, WorkflowContext context, String agentId,
+                    SubAgentSkillExecutionPort skillExecutor) {
+        super(agentId, ProcessPriority.NORMAL, 20000);
         this.node = node;
         this.context = context;
         this.runId = context.getWorkflowId();
+        this.skillExecutor = skillExecutor == null
+                ? SubAgentSkillExecutionPort.failClosed() : skillExecutor;
         this.singleSkill = resolveSkill(node);
     }
 
@@ -78,12 +103,10 @@ public class SubAgent extends AbstractAgent {
         if (exec == null) return null;
         if (exec.startsWith("sub:")) {
             String skill = exec.substring(4).trim();
-            // 校验工具是否已注册
-            if (ToolRegistry.instance().get(skill).isEmpty()) {
-                log.warn("[SubAgent:{}] 技能 '{}' 未在 ToolRegistry 注册，将降级为 LLM 推理",
-                        agentId, skill);
-                return null;
-            }
+            if (skill.isBlank()) return null;
+            // The old ToolRegistry lookup was not an execution authority and
+            // caused an ungoverned SDK fallback.  Keep the declared skill and
+            // let the injected port accept or reject it deterministically.
             return skill;
         }
         // "sub" / "subagent" 无特定技能
@@ -138,12 +161,15 @@ public class SubAgent extends AbstractAgent {
     /**
      * 直接调用单一技能工具 — 最短路径，不经过 LLM。
      */
-    private void executeSingleSkill(Map<String, Object> inputs) {
+    void executeSingleSkill(Map<String, Object> inputs) {
         AiosEventSchema.emit(AiosEventSchema.dagNodeToolCalling(
                 agentId, runId, node.instanceId(), node.role(), singleSkill));
 
         log.info("[SubAgent:{}] 调用工具: {} args={}", agentId, singleSkill, inputs.keySet());
-        SyscallResponse resp = sdk.callTool(agentId, singleSkill, inputs);
+        SyscallResponse resp = skillExecutor.execute(agentId, singleSkill, inputs);
+        if (resp == null) {
+            resp = SyscallResponse.fail("SUBAGENT_GOVERNANCE_RESULT_MISSING");
+        }
 
         if (!resp.success()) {
             node.putOutput("_tool_success", false);

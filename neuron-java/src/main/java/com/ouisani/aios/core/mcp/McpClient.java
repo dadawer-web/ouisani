@@ -3,15 +3,19 @@ package com.ouisani.aios.core.mcp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * MCP 客户端 — 管理与 MCP 服务器子进程的完整生命周期。
@@ -46,6 +50,8 @@ public class McpClient {
     private String negotiatedProtocolVersion;
     /** 会话生命周期策略 — 控制连接保活行为 */
     private SessionLifecycle lifecycle = DEFAULT_LIFECYCLE;
+    /** Non-secret cache scope assigned only by the governed session factory. */
+    private String sessionRegistryKey;
 
     /**
      * 创建使用 Stdio 传输的 MCP 客户端。
@@ -66,25 +72,51 @@ public class McpClient {
         this.transport = transport;
     }
 
+    /** Stable server binding used by governed caller composition. */
+    public String serverName() {
+        return serverName;
+    }
+
     /**
      * 连接到 Stdio 类型的 MCP 服务器。
      */
     public void connect(List<String> command) throws IOException {
-        log.info("[MCP Client] 正在通过 Stdio 连接服务器 '{}'", serverName);
-        if (transport instanceof McpStdioTransport stdio) {
-            stdio.start(command, this::handleIncomingMessage);
-        } else {
-            throw new IOException("Cannot use stdio connect with non-stdio transport");
+        throw governanceRequired("MCP_STDIO_GOVERNANCE_CONTEXT_REQUIRED");
+    }
+
+    /**
+     * Canonical stdio connection entry.  The legacy {@link #connect(List)}
+     * overload remains source-compatible but the transport rejects it before
+     * a child process can be created.
+     */
+    public void connectGoverned(List<String> command,
+                                McpStdioTransport.CanonicalProcessStartContext context)
+            throws IOException {
+        log.info("[MCP Client] 正在通过 canonical Stdio 边界连接服务器 '{}'", serverName);
+        if (!(transport instanceof McpStdioTransport stdio)) {
+            throw new IOException("MCP_STDIO_TRANSPORT_REQUIRED");
+        }
+        if (context == null || !serverName.equals(context.serverName())) {
+            throw new IOException("MCP_STDIO_SERVER_CONTEXT_MISMATCH");
+        }
+        McpStdioTransport.StartResult result = stdio.startGoverned(
+                command, this::handleIncomingMessage, context);
+        if (!result.accepted()) throw new IOException(result.reasonCode());
+        if (result.replayed()) {
+            if (stdio.isRunning()) return;
+            throw new IOException("MCP_STDIO_REPLAY_PROCESS_NOT_RUNNING");
         }
 
         // ── MCP 规范握手流程 ──
         try {
-            performHandshake();
-            log.info("[MCP Client] 服务器 '{}' 已连接并初始化，Protocol={}", serverName, negotiatedProtocolVersion);
+            performHandshakeGoverned(context);
+            log.info("[MCP Client] 服务器 '{}' 已通过 canonical Stdio 初始化，Protocol={}",
+                    serverName, negotiatedProtocolVersion);
         } catch (Exception e) {
-            log.error("[MCP Client] 服务器 '{}' 握手失败: {}", serverName, e.getMessage());
+            log.error("[MCP Client] 服务器 '{}' canonical Stdio 握手失败: {}",
+                    serverName, e.getClass().getSimpleName());
             transport.close();
-            throw new IOException("MCP 握手失败: " + e.getMessage(), e);
+            throw new IOException("MCP_STDIO_HANDSHAKE_FAILED", e);
         }
     }
 
@@ -92,21 +124,41 @@ public class McpClient {
      * 连接到 HTTP/SSE 类型的 MCP 服务器。
      */
     public void connectHttp() throws IOException {
-        log.info("[MCP Client] 正在通过 HTTP/SSE 连接服务器 '{}'", serverName);
-        if (transport instanceof McpHttpTransport http) {
-            http.start(this::handleIncomingMessage);
-        } else {
-            throw new IOException("Cannot use HTTP connect with non-HTTP transport");
+        throw governanceRequired("MCP_HTTP_GOVERNANCE_CONTEXT_REQUIRED");
+    }
+
+    /**
+     * Canonical HTTP/SSE connection entry.  The transport claims the
+     * connection before scheduling any network I/O; the legacy
+     * {@link #connectHttp()} overload remains source-compatible but cannot
+     * start a remote session.
+     */
+    public void connectHttpGoverned(
+            McpHttpTransport.CanonicalHttpConnectionContext context) throws IOException {
+        log.info("[MCP Client] 正在通过 canonical HTTP 边界连接服务器 '{}'", serverName);
+        if (!(transport instanceof McpHttpTransport http)) {
+            throw new IOException("MCP_HTTP_TRANSPORT_REQUIRED");
+        }
+        if (context == null || !serverName.equals(context.serverName())) {
+            throw new IOException("MCP_HTTP_SERVER_CONTEXT_MISMATCH");
+        }
+        McpHttpTransport.StartResult result = http.startGoverned(
+                this::handleIncomingMessage, context);
+        if (!result.accepted()) throw new IOException(result.reasonCode());
+        if (result.replayed()) {
+            if (http.isRunning()) return;
+            throw new IOException("MCP_HTTP_REPLAY_CONNECTION_NOT_RUNNING");
         }
 
-        // ── MCP 规范握手流程 ──
         try {
-            performHandshake();
-            log.info("[MCP Client] 服务器 '{}' 已通过 HTTP 连接并初始化，Protocol={}", serverName, negotiatedProtocolVersion);
-        } catch (Exception e) {
-            log.error("[MCP Client] 服务器 '{}' HTTP 握手失败: {}", serverName, e.getMessage());
-            transport.close();
-            throw new IOException("MCP HTTP 握手失败: " + e.getMessage(), e);
+            performHandshakeGoverned(context.action(), context.evidenceContext(), context.serverName());
+            log.info("[MCP Client] 服务器 '{}' 已通过 canonical HTTP 初始化，Protocol={}",
+                    serverName, negotiatedProtocolVersion);
+        } catch (Exception failure) {
+            log.error("[MCP Client] 服务器 '{}' canonical HTTP 握手失败: {}",
+                    serverName, failure.getClass().getSimpleName());
+            http.close();
+            throw new IOException("MCP_HTTP_HANDSHAKE_FAILED", failure);
         }
     }
 
@@ -118,7 +170,23 @@ public class McpClient {
      * 2. 服务端响应其 capabilities 和 protocolVersion
      * 3. 客户端发送 notifications/initialized 通知，握手完成
      */
-    private void performHandshake() {
+    private void performHandshakeGoverned(McpStdioTransport.CanonicalProcessStartContext context) {
+        if (context == null || !serverName.equals(context.serverName())
+                || !context.evidenceContext().matches(context.action())) {
+            throw new IllegalArgumentException("MCP_HANDSHAKE_CANONICAL_CONTEXT_INVALID");
+        }
+        performHandshakeGoverned(context.action(), context.evidenceContext(), context.serverName());
+    }
+
+    private void performHandshakeGoverned(
+            ActionEnvelope action,
+            GovernedMcpHttpTransport.McpExecutionEvidenceContext evidenceContext,
+            String expectedServerName) {
+        if (action == null || evidenceContext == null
+                || !serverName.equals(expectedServerName)
+                || !evidenceContext.matches(action)) {
+            throw new IllegalArgumentException("MCP_HANDSHAKE_CANONICAL_CONTEXT_INVALID");
+        }
         // 构建 initialize 请求参数
         ObjectNode initParams = mapper.createObjectNode();
         initParams.put("protocolVersion", PROTOCOL_VERSION);
@@ -135,25 +203,25 @@ public class McpClient {
         initParams.set("capabilities", capabilities);
 
         // 发送 initialize 请求（超时 10 秒）
-        JsonNode initResult = request("initialize", initParams, 10_000);
+        JsonNode initResult = requestInternal("initialize", initParams, 10_000);
 
         // 解析服务端能力
         if (initResult != null) {
             this.serverCapabilities = initResult.path("capabilities");
             this.negotiatedProtocolVersion = initResult.path("protocolVersion").asText(PROTOCOL_VERSION);
             JsonNode serverInfo = initResult.path("serverInfo");
-            String serverName = serverInfo.path("name").asText("unknown");
+            String remoteServerName = serverInfo.path("name").asText("unknown");
             String serverVersion = serverInfo.path("version").asText("unknown");
             log.info("[MCP Client] 服务器信息: name={}, version={}, protocol={}, capabilities={}",
-                    serverName, serverVersion, negotiatedProtocolVersion,
+                    remoteServerName, serverVersion, negotiatedProtocolVersion,
                     serverCapabilities != null && !serverCapabilities.isMissingNode() ? serverCapabilities.fieldNames().hasNext() : "none");
         }
 
         // 发送 initialized 通知（无 id，不需要响应）
         try {
             McpNotification notification = new McpNotification("notifications/initialized", null);
-            transport.send(mapper.writeValueAsString(notification));
-            log.debug("[MCP Client] 已发送 notifications/initialized 到服务器 '{}'", serverName);
+            sendRequest(mapper.writeValueAsString(notification));
+            log.debug("[MCP Client] 已发送 notifications/initialized 到服务器 '{}'", expectedServerName);
         } catch (IOException e) {
             log.warn("[MCP Client] 发送 initialized 通知失败: {}", e.getMessage());
         }
@@ -183,9 +251,59 @@ public class McpClient {
     }
 
     /**
-     * 发送请求并阻塞等待结果 (支持超时)
+     * Compatibility request seam.  The old overload remains source-compatible,
+     * but it can no longer send any protocol request without an explicit
+     * canonical operation context.  Handshake and discovery use their
+     * dedicated governed methods below; this prevents an old caller from
+     * turning a low-level client into an unscoped network bypass.
      */
     public JsonNode request(String method, JsonNode params, long timeoutMs) {
+        if ("tools/call".equals(method)) {
+            throw new IllegalStateException("MCP_GOVERNANCE_CONTEXT_REQUIRED");
+        }
+        if ("tools/list".equals(method)) {
+            throw new IllegalStateException("MCP_DISCOVERY_GOVERNANCE_CONTEXT_REQUIRED");
+        }
+        throw new IllegalStateException("MCP_CONTROL_GOVERNANCE_CONTEXT_REQUIRED");
+    }
+
+    /**
+     * Sends one MCP tools/call only after the owning governed tool has
+     * validated the Action/Delegation/Evidence context.  The public legacy
+     * {@link #request(String, JsonNode, long)} method intentionally rejects
+     * the same operation before it can touch the transport.
+     */
+    public JsonNode requestGoverned(String method, JsonNode params, long timeoutMs,
+                                    GovernedExecutionToken token,
+                                    McpToolExecutionContext executionContext) {
+        String invalid = validateGovernedRequest(method, params, token, executionContext);
+        if (invalid != null) throw new IllegalArgumentException(invalid);
+        return requestInternal(method, params, timeoutMs);
+    }
+
+    /**
+     * Sends the read-only {@code tools/list} discovery request through the
+     * canonical control transport.  The legacy request overload remains
+     * source-compatible, but a registry caller must provide the explicit
+     * Run/identity/delegation/evidence context here before the client is
+     * touched.
+     */
+    public JsonNode requestGovernedControl(String method, JsonNode params, long timeoutMs,
+                                           GovernedExecutionToken token,
+                                           McpDiscoveryExecutionContext discoveryContext) {
+        String invalid = validateGovernedDiscoveryRequest(method, params, token, discoveryContext);
+        if (invalid != null) throw new IllegalArgumentException(invalid);
+        if (!token.consume()) throw new IllegalArgumentException("MCP_DISCOVERY_TOKEN_REUSED");
+        return requestInternal(method, params, timeoutMs);
+    }
+
+    private JsonNode requestInternal(String method, JsonNode params, long timeoutMs) {
+        if (method == null || method.isBlank()) {
+            throw new IllegalArgumentException("MCP_METHOD_REQUIRED");
+        }
+        if (timeoutMs <= 0) {
+            throw new IllegalArgumentException("MCP_TIMEOUT_INVALID");
+        }
         String id = UUID.randomUUID().toString();
         McpRequest req = new McpRequest(id, method, params);
 
@@ -193,7 +311,7 @@ public class McpClient {
         pendingRequests.put(id, future);
 
         try {
-            transport.send(mapper.writeValueAsString(req));
+            sendRequest(mapper.writeValueAsString(req));
 
             // 使用 Virtual Threads 阻塞等待，不消耗物理线程
             McpResponse response = future.get(timeoutMs, TimeUnit.MILLISECONDS);
@@ -213,10 +331,89 @@ public class McpClient {
         }
     }
 
+    private void sendRequest(String jsonMessage) throws IOException {
+        if (transport instanceof McpHttpTransport http) {
+            if (McpHttpTransport.isToolCallMessage(jsonMessage)) {
+                http.sendGoverned(jsonMessage);
+            } else {
+                http.sendControlGoverned(jsonMessage);
+            }
+        } else if (transport instanceof McpStdioTransport stdio) {
+            if (McpHttpTransport.isToolCallMessage(jsonMessage)) {
+                stdio.sendGoverned(jsonMessage);
+            } else {
+                stdio.sendControlGoverned(jsonMessage);
+            }
+        } else {
+            throw new IOException("MCP governed transport type is not supported");
+        }
+    }
+
+    private static IOException governanceRequired(String reasonCode) {
+        return new IOException(reasonCode);
+    }
+
+    private String validateGovernedRequest(String method, JsonNode params,
+                                           GovernedExecutionToken token,
+                                           McpToolExecutionContext executionContext) {
+        // Establish the canonical boundary before inspecting the request
+        // shape.  A caller without an Action/Evidence context must receive a
+        // stable governance error and must never learn or reach transport
+        // details through this seam.
+        if (token == null || executionContext == null) {
+            return "MCP_GOVERNANCE_CONTEXT_REQUIRED";
+        }
+        if (!"tools/call".equals(method) || params == null || !params.isObject()
+                || !params.path("name").isTextual() || params.path("name").asText().isBlank()
+                || !params.path("arguments").isObject()) {
+            return "MCP_GOVERNED_REQUEST_SHAPE_INVALID";
+        }
+        if (!token.matches(executionContext.action())
+                || !executionContext.evidenceContext().matches(executionContext.action())) {
+            return "MCP_GOVERNANCE_CONTEXT_INVALID";
+        }
+        String target = executionContext.action().target();
+        if (target == null || !target.startsWith("mcp://" + serverName + "/")) {
+            return "MCP_GOVERNED_SERVER_CONTEXT_MISMATCH";
+        }
+        String expectedTool = target.substring(("mcp://" + serverName + "/").length());
+        return expectedTool.equals(params.path("name").asText())
+                ? null : "MCP_GOVERNED_TARGET_MISMATCH";
+    }
+
+    private String validateGovernedDiscoveryRequest(
+            String method, JsonNode params, GovernedExecutionToken token,
+            McpDiscoveryExecutionContext discoveryContext) {
+        if (token == null || discoveryContext == null) {
+            return "MCP_DISCOVERY_GOVERNANCE_CONTEXT_REQUIRED";
+        }
+        if (!"tools/list".equals(method) || (params != null && !params.isObject())) {
+            return "MCP_DISCOVERY_REQUEST_SHAPE_INVALID";
+        }
+        if (!serverName.equals(discoveryContext.serverName())
+                || !token.matches(discoveryContext.action())
+                || !discoveryContext.evidenceContext().matches(discoveryContext.action())) {
+            return "MCP_DISCOVERY_GOVERNANCE_CONTEXT_INVALID";
+        }
+        String expectedTarget = "mcp://" + serverName + "/tools/list";
+        return expectedTarget.equals(discoveryContext.action().target())
+                ? null : "MCP_DISCOVERY_TARGET_MISMATCH";
+    }
+
     public void disconnect() {
         transport.close();
         pendingRequests.values().forEach(f -> f.completeExceptionally(new RuntimeException("客户端已断开连接")));
         pendingRequests.clear();
+    }
+
+    /** Package-private cleanup hook for an owning compatibility registry. */
+    void releaseFromSessionRegistry() {
+        if (sessionRegistryKey != null) {
+            McpSessionRegistry.instance().releaseSession(serverName, sessionRegistryKey);
+            sessionRegistryKey = null;
+        } else {
+            disconnect();
+        }
     }
 
     /** 获取服务端能力（握手后可用） */
@@ -274,26 +471,96 @@ public class McpClient {
      * @see SessionLifecycle
      */
     public static McpClient getOrCreateSession(String serverName, List<String> command,
-                                                 SessionLifecycle lifecycle) throws IOException {
+                                                  SessionLifecycle lifecycle) throws IOException {
+        throw new IOException("MCP_SESSION_CANONICAL_CONTEXT_REQUIRED");
+    }
+
+    /**
+     * Canonical cache-first session composition.  The cache key is derived
+     * from the explicit Organization/Run/identity/delegation binding and the
+     * command digest; it is never a process-wide "current run".  The factory
+     * and boundary are injected so tests and hosts can use a fixed transport
+     * without reintroducing a global execution path.
+     */
+    public static synchronized McpClient getOrCreateSession(
+            String serverName, List<String> command, SessionLifecycle lifecycle,
+            McpStdioTransport.CanonicalProcessStartContext context,
+            McpStdioTransport.CanonicalProcessStartBoundary boundary,
+            Supplier<McpClient> clientFactory) throws IOException {
+        if (serverName == null || serverName.isBlank()) {
+            throw new IOException("MCP_SESSION_SERVER_REQUIRED");
+        }
+        if (context == null || !serverName.equals(context.serverName())) {
+            throw new IOException("MCP_SESSION_CANONICAL_CONTEXT_INVALID");
+        }
+        if (boundary == null || clientFactory == null) {
+            throw new IOException("MCP_SESSION_CANONICAL_COMPOSITION_REQUIRED");
+        }
         SessionLifecycle strategy = lifecycle != null ? lifecycle : DEFAULT_LIFECYCLE;
+        String scopeKey = canonicalSessionScope(context);
 
-        // 缓存优先：查找已有会话
-        McpClient cached = McpSessionRegistry.instance().getSession(serverName, strategy);
-        if (cached != null) {
-            return cached;
+        McpSessionRegistry registry = McpSessionRegistry.instance();
+        McpClient cached = registry.getSession(serverName, strategy, scopeKey);
+        if (cached != null) return cached;
+
+        McpClient client = Objects.requireNonNull(clientFactory.get(),
+                "MCP session client factory returned null");
+        if (!serverName.equals(client.serverName()) || !(client.transport instanceof McpStdioTransport stdio)) {
+            throw new IOException("MCP_SESSION_CANONICAL_STDIO_REQUIRED");
         }
-
-        // 缓存未命中：创建新会话
-        McpClient client = new McpClient(serverName);
+        stdio.configureCanonicalBoundary(boundary);
         client.setLifecycle(strategy);
-        client.connect(command);
+        client.sessionRegistryKey = scopeKey;
+        client.connectGoverned(command, context);
 
-        // KEEP_ALIVE 和 AGENT_LOOP 策略注册到缓存
         if (strategy != SessionLifecycle.ALWAYS_CLOSE) {
-            McpSessionRegistry.instance().registerSession(serverName, client, strategy);
+            registry.registerSession(serverName, client, strategy, scopeKey);
         }
-
         return client;
+    }
+
+    /** Convenience composition using the production stdio client factory. */
+    public static McpClient getOrCreateSession(
+            String serverName, List<String> command, SessionLifecycle lifecycle,
+            McpStdioTransport.CanonicalProcessStartContext context,
+            McpStdioTransport.CanonicalProcessStartBoundary boundary) throws IOException {
+        return getOrCreateSession(serverName, command, lifecycle, context, boundary,
+                () -> new McpClient(serverName));
+    }
+
+    static String canonicalSessionScope(
+            McpStdioTransport.CanonicalProcessStartContext context) {
+        ActionEnvelope action = context.action();
+        return canonicalSessionScope(context.serverName(), action, context.commandDigest());
+    }
+
+    static String canonicalSessionScope(
+            McpHttpTransport.CanonicalHttpConnectionContext context) {
+        return canonicalSessionScope(context.serverName(), context.action(),
+                context.endpointDigest());
+    }
+
+    private static String canonicalSessionScope(String serverName,
+                                                ActionEnvelope action,
+                                                String connectionDigest) {
+        return String.join("|", "mcp-session-v1", serverName,
+                safeScopePart(action.tenantId()), safeScopePart(action.workflowId()),
+                safeScopePart(action.runId()), safeScopePart(action.agentId()),
+                safeScopePart(action.executorId()), safeScopePart(action.delegationId()),
+                safeScopePart(action.target()), connectionDigest);
+    }
+
+    /** Package-private composition hook for the registry's fixed HTTP client. */
+    void configureCanonicalHttpBoundary(
+            McpHttpTransport.CanonicalHttpConnectionBoundary boundary) {
+        if (!(transport instanceof McpHttpTransport http)) {
+            throw new IllegalArgumentException("MCP_HTTP_TRANSPORT_REQUIRED");
+        }
+        http.configureCanonicalBoundary(boundary);
+    }
+
+    private static String safeScopePart(String value) {
+        return value == null || value.isBlank() ? "-" : value.replace("|", "%7C");
     }
 
     /**
@@ -320,7 +587,7 @@ public class McpClient {
      */
     public void closeSession() {
         if (lifecycle == SessionLifecycle.AGENT_LOOP) {
-            McpSessionRegistry.instance().releaseSession(serverName);
+            releaseFromSessionRegistry();
         } else {
             disconnect();
         }

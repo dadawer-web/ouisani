@@ -39,6 +39,8 @@ public final class A2aProtocol {
         STATUS_RESPONSE,
         /** 广播 — 向所有连接的节点广播消息 */
         BROADCAST,
+        /** Canonical AgentMessageEnvelope transport; no free-form payload. */
+        AGENT_MESSAGE,
         /** 心跳 — 保持连接活跃 */
         HEARTBEAT,
         /** 节点注册 — 新节点加入联邦 */

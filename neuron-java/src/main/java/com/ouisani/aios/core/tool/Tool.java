@@ -90,6 +90,16 @@ public interface Tool<I extends ToolInput> {
     }
 
     /**
+     * Whether a completed result can be reconstructed after a process
+     * restart. Tools returning one-shot sensitive material must return false;
+     * the durable ledger will refuse to replay them instead of invoking the
+     * side effect a second time.
+     */
+    default boolean replayableOutput() {
+        return true;
+    }
+
+    /**
      * 工具的系统提示词 — 注入到 LLM 上下文中，指导如何使用该工具。
      * 默认为空，子类可覆盖。
      */

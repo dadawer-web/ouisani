@@ -1,9 +1,11 @@
 package com.ouisani.aios.vfs;
 
 import com.ouisani.aios.core.VfsNode;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -51,14 +53,51 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
     private final AtomicLong successCount = new AtomicLong(0);
     private final AtomicLong failCount = new AtomicLong(0);
 
+    /** The only seam used after the canonical governance marker is consumed. */
+    private final NativeNotificationSender notificationSender;
+    private final NativeProcessStarter nativeProcessStarter;
+
     public DesktopNotifyNode(String path) {
-        this(path, 0, 0222); // 只写权限
+        this(path, 0, 0222, null); // 只写权限
     }
 
     public DesktopNotifyNode(String path, int ownerUid, int permissions) {
+        this(path, ownerUid, permissions, null);
+    }
+
+    /**
+     * Deterministic injection seam for the governed leaf and offline tests.
+     * The default constructor still uses the real platform notification
+     * implementation; this overload does not weaken the raw VFS boundary.
+     */
+    public DesktopNotifyNode(String path, NativeNotificationSender notificationSender) {
+        this(path, 0, 0222, notificationSender, null);
+    }
+
+    /**
+     * Deterministic injection seam for the native Process leaf.  The default
+     * notification sender still selects the real platform command; tests can
+     * inject a recording Process starter without touching a desktop.
+     */
+    public DesktopNotifyNode(String path, NativeProcessStarter nativeProcessStarter) {
+        this(path, 0, 0222, null, nativeProcessStarter);
+    }
+
+    private DesktopNotifyNode(String path, int ownerUid, int permissions,
+                              NativeNotificationSender notificationSender) {
+        this(path, ownerUid, permissions, notificationSender, null);
+    }
+
+    private DesktopNotifyNode(String path, int ownerUid, int permissions,
+                              NativeNotificationSender notificationSender,
+                              NativeProcessStarter nativeProcessStarter) {
         this.path = path;
         this.ownerUid = ownerUid;
         this.permissions = permissions;
+        this.notificationSender = notificationSender == null
+                ? this::sendNativeNotification : notificationSender;
+        this.nativeProcessStarter = nativeProcessStarter == null
+                ? DesktopNotifyNode::startNativeProcess : nativeProcessStarter;
     }
 
     @Override
@@ -104,8 +143,31 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
      * }
      * </pre>
      */
+    /**
+     * Legacy VFS writes cannot carry the canonical Action/Approval/Evidence
+     * context and therefore refuse before parsing, counters, or a host call.
+     */
     @Override
+    @Deprecated
     public boolean write(String payload) {
+        log.warn("[DesktopNotify] reason=governance_context_required");
+        return false;
+    }
+
+    /**
+     * Governed notification leaf.  The marker is issued only by the governed
+     * executor after identity, policy, approval, digest and ledger checks.
+     * It is consumed before any notification state or host process changes.
+     */
+    public boolean writeGoverned(String payload, GovernedExecutionToken token) {
+        if (token == null || !token.consume()) {
+            log.warn("[DesktopNotify] reason=governance_token_missing_or_reused");
+            return false;
+        }
+        return writeAfterGovernance(payload);
+    }
+
+    private boolean writeAfterGovernance(String payload) {
         if (payload == null || payload.isBlank()) return false;
 
         totalNotifications.incrementAndGet();
@@ -132,7 +194,7 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
         }
 
         // 发送原生通知
-        boolean sent = sendNativeNotification(title, message, level);
+        boolean sent = notificationSender.send(title, message, level);
 
         if (sent) {
             successCount.incrementAndGet();
@@ -172,7 +234,7 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
                 "display notification \"%s\" with title \"%s\"%s",
                 escapeAppleScript(message), escapeAppleScript(title), sound);
 
-        return execCommand("osascript", "-e", script);
+        return execCommandAfterGovernance("osascript", "-e", script);
     }
 
     /**
@@ -186,7 +248,7 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
             case CRITICAL -> "critical";
         };
 
-        return execCommand("notify-send", "-u", urgency, title, message);
+        return execCommandAfterGovernance("notify-send", "-u", urgency, title, message);
     }
 
     /**
@@ -197,7 +259,7 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
                 "New-BurntToastNotification -Text '%s', '%s'",
                 escapePowerShell(title), escapePowerShell(message));
 
-        return execCommand("powershell", "-Command", psCommand);
+        return execCommandAfterGovernance("powershell", "-Command", psCommand);
     }
 
     /**
@@ -250,11 +312,9 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
 
     // ── 命令执行 ──
 
-    private boolean execCommand(String... command) {
+    private boolean execCommandAfterGovernance(String... command) {
         try {
-            ProcessBuilder pb = new ProcessBuilder(command);
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            Process process = nativeProcessStarter.start(command);
             process.getInputStream().transferTo(java.io.OutputStream.nullOutputStream());
             boolean completed = process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
             if (!completed) {
@@ -266,6 +326,13 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
             log.debug("[DesktopNotify] Command failed: {}", e.getMessage());
             return false;
         }
+    }
+
+    /** The only native ProcessBuilder leaf for the governed desktop notification path. */
+    private static Process startNativeProcess(String... command) throws IOException {
+        ProcessBuilder process = new ProcessBuilder(command);
+        process.redirectErrorStream(true);
+        return process.start();
     }
 
     // ── 转义 ──
@@ -308,4 +375,14 @@ public non-sealed class DesktopNotifyNode implements VfsNode {
     public long totalNotifications() { return totalNotifications.get(); }
     public long successCount() { return successCount.get(); }
     public long failCount() { return failCount.get(); }
+
+    @FunctionalInterface
+    public interface NativeNotificationSender {
+        boolean send(String title, String message, NotifyLevel level);
+    }
+
+    @FunctionalInterface
+    public interface NativeProcessStarter {
+        Process start(String... command) throws IOException;
+    }
 }

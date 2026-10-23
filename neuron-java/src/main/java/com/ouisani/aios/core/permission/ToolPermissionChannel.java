@@ -5,12 +5,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 /**
  * 工具级权限审批通道 — 把 {@link PermissionChecker} 的 ASK 决策真正暴露给人类裁决。
@@ -24,11 +26,9 @@ import java.util.concurrent.TimeoutException;
  *   <li>{@link ApprovalResponse#DENY} — 拒绝</li>
  * </ul>
  * <p>
- * <b>零回归 fallback</b>：当 EventBus 上无审批订阅者时（含所有单测、headless 运行），
- * {@link #requestApproval} 立即返回 {@link ApprovalResponse#ALLOW_ONCE}，行为与
- * QueryEngine 原「ASK 自动放行」完全一致。仅当前端通过
- * {@code /api/permission/stream} WS 连接并订阅 {@link #CHANNEL} 时，
- * {@code subscriberCount > 0} 才激活真正的阻塞审批。
+ * <b>Fail-closed</b>：当 EventBus 上无审批订阅者时（含 headless 运行），
+ * {@link #requestApproval} 立即返回 {@link ApprovalResponse#DENY}；只有前端通过
+ * {@code /api/permission/stream} WS 连接并订阅 {@link #CHANNEL} 后，才进入阻塞审批。
  * <p>
  * <b>线程模型</b>：QueryEngine 在虚拟线程上调用 {@link #requestApproval}，
  * {@code CompletableFuture.get} 不 pin 虚拟线程，阻塞是友好的。
@@ -63,14 +63,17 @@ public final class ToolPermissionChannel {
         /** 拒绝执行。 */
         DENY;
 
-        /** 容错解析：未知字符串 → ALLOW_ONCE（保守放行，不破坏流水线）。 */
+        /** 安全解析：未知、空或缺失字符串均拒绝，避免协议错误变成放行。 */
         public static ApprovalResponse safeValueOf(String s) {
-            if (s == null) return ALLOW_ONCE;
+            if (s == null || s.isBlank()) {
+                log.warn("[ToolPermission] reason_code=EMPTY_APPROVAL_DECISION");
+                return DENY;
+            }
             try {
-                return ApprovalResponse.valueOf(s.trim().toUpperCase());
+                return ApprovalResponse.valueOf(s.trim().toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException e) {
-                log.warn("[ToolPermission] 未知审批决策 '{}'，保守按 ALLOW_ONCE 处理", s);
-                return ALLOW_ONCE;
+                log.warn("[ToolPermission] reason_code=UNKNOWN_APPROVAL_DECISION");
+                return DENY;
             }
         }
     }
@@ -103,7 +106,7 @@ public final class ToolPermissionChannel {
      * <p>
      * 流程：
      * <ol>
-     *   <li>EventBus 无订阅者 → 立即返回 {@link ApprovalResponse#ALLOW_ONCE}（零回归 fallback）</li>
+     *   <li>EventBus 无订阅者 → 立即返回 {@link ApprovalResponse#DENY}</li>
      *   <li>否则广播 {@link #CHANNEL} 携带
      *       {requestId, agentId, toolName, target, description, depth, parentChain, isSubAgent, timestamp}，</li>
      *   <li>阻塞 {@code future.get(120s)}；超时/异常 → {@link ApprovalResponse#DENY}</li>
@@ -160,13 +163,27 @@ public final class ToolPermissionChannel {
                                                    String traceId) {
         EventBus bus = EventBus.instance();
 
-        // 零回归 fallback：无审批订阅者时自动放行（与 QueryEngine 原行为一致）
+        // 没有能接收审批请求的消费者时，危险动作必须默认拒绝。
         if (bus.subscriberCount(CHANNEL) == 0) {
-            log.debug("[ToolPermission] 无审批订阅者，自动放行: agent={}, tool={}, depth={}",
-                    agentId, toolName, depth);
-            return ApprovalResponse.ALLOW_ONCE;
+            log.warn("[ToolPermission] reason_code=NO_APPROVAL_SUBSCRIBERS tool={} depth={}",
+                    safeLogValue(toolName), depth);
+            return ApprovalResponse.DENY;
         }
 
+        return requestApproval(agentId, toolName, target, description, depth, parentChain,
+                isSubAgent, timeoutSeconds, actionDigest, workflowId, traceId,
+                payload -> bus.broadcast(CHANNEL, payload));
+    }
+
+    /**
+     * 发送并等待审批结果的内部实现。publisher 仅用于测试注入发布异常，生产路径仍使用 EventBus。
+     */
+    private static ApprovalResponse requestApproval(String agentId, String toolName,
+                                                    String target, String description,
+                                                    int depth, List<String> parentChain,
+                                                    boolean isSubAgent, long timeoutSeconds,
+                                                    String actionDigest, String workflowId,
+                                                    String traceId, Consumer<String> publisher) {
         String requestId = "perm_" + UUID.randomUUID();
         CompletableFuture<ApprovalResponse> future = new CompletableFuture<>();
         pending.put(requestId, future);
@@ -178,18 +195,32 @@ public final class ToolPermissionChannel {
                 depth, parentChain, isSubAgent, actionDigest, workflowId, traceId);
 
         try {
-            bus.broadcast(CHANNEL, payload);
-            log.info("[ToolPermission] 已广播审批请求: requestId={}, agent={}, tool={}, target={}, depth={}, isSubAgent={}",
-                    requestId, agentId, toolName, target, depth, isSubAgent);
-            return future.get(timeoutSeconds, TimeUnit.SECONDS);
+            if (publisher == null) {
+                log.warn("[ToolPermission] reason_code=APPROVAL_PUBLISHER_MISSING requestId={}", requestId);
+                return ApprovalResponse.DENY;
+            }
+            publisher.accept(payload);
+            log.info("[ToolPermission] reason_code=APPROVAL_REQUEST_BROADCAST requestId={} tool={} depth={}",
+                    requestId, safeLogValue(toolName), depth);
+            ApprovalResponse response = future.get(timeoutSeconds, TimeUnit.SECONDS);
+            if (response == null) {
+                log.warn("[ToolPermission] reason_code=EMPTY_APPROVAL_RESPONSE requestId={}", requestId);
+                return ApprovalResponse.DENY;
+            }
+            return response;
         } catch (TimeoutException e) {
-            log.warn("[ToolPermission] 审批超时 ({}s)，默认拒绝: requestId={}, tool={}, depth={}",
-                    timeoutSeconds, requestId, toolName, depth);
+            log.warn("[ToolPermission] reason_code=APPROVAL_TIMEOUT requestId={} timeoutSeconds={}",
+                    requestId, timeoutSeconds);
             return ApprovalResponse.DENY;
-        } catch (ExecutionException | InterruptedException e) {
-            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
-            log.warn("[ToolPermission] 审批等待异常: requestId={}, error={}",
-                    requestId, e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("[ToolPermission] reason_code=APPROVAL_INTERRUPTED requestId={}", requestId);
+            return ApprovalResponse.DENY;
+        } catch (ExecutionException e) {
+            log.warn("[ToolPermission] reason_code=APPROVAL_EXCEPTION requestId={}", requestId);
+            return ApprovalResponse.DENY;
+        } catch (RuntimeException e) {
+            log.warn("[ToolPermission] reason_code=APPROVAL_EXCEPTION requestId={}", requestId);
             return ApprovalResponse.DENY;
         } finally {
             pending.remove(requestId);
@@ -249,15 +280,19 @@ public final class ToolPermissionChannel {
     public static boolean respond(String requestId, ApprovalResponse response, String actionDigest) {
         CompletableFuture<ApprovalResponse> future = pending.get(requestId);
         if (future == null) {
-            log.warn("[ToolPermission] 审批 ID 不存在或已过期: {}", requestId);
+            log.warn("[ToolPermission] reason_code=APPROVAL_REQUEST_NOT_FOUND");
             return false;
         }
         String expectedDigest = pendingDigests.get(requestId);
-        if (expectedDigest != null && actionDigest != null && !expectedDigest.equals(actionDigest)) {
-            log.warn("[ToolPermission] 审批摘要不匹配: requestId={}", requestId);
+        if (expectedDigest != null && !expectedDigest.equals(actionDigest)) {
+            log.warn("[ToolPermission] reason_code=APPROVAL_DIGEST_MISMATCH requestId={}", requestId);
             return false;
         }
-        return future.complete(response);
+        ApprovalResponse safeResponse = response == null ? ApprovalResponse.DENY : response;
+        if (response == null) {
+            log.warn("[ToolPermission] reason_code=EMPTY_APPROVAL_RESPONSE requestId={}", requestId);
+        }
+        return future.complete(safeResponse);
     }
 
     /** 待处理的审批请求数量 — 监控/测试用。 */
@@ -265,9 +300,30 @@ public final class ToolPermissionChannel {
         return pending.size();
     }
 
+    /**
+     * 仅供同包回归测试注入发布异常；不绕过订阅者检查，也不改变生产事件协议。
+     */
+    static ApprovalResponse requestApprovalWithPublisherForTest(
+            String agentId, String toolName, String target, String description,
+            int depth, List<String> parentChain, boolean isSubAgent, long timeoutSeconds,
+            Consumer<String> publisher) {
+        if (EventBus.instance().subscriberCount(CHANNEL) == 0) {
+            log.warn("[ToolPermission] reason_code=NO_APPROVAL_SUBSCRIBERS tool={} depth={}",
+                    safeLogValue(toolName), depth);
+            return ApprovalResponse.DENY;
+        }
+        return requestApproval(agentId, toolName, target, description, depth, parentChain,
+                isSubAgent, timeoutSeconds, null, null, null, publisher);
+    }
+
     /** JSON 字符串转义 — 避免 toolName/description 含引号破坏 payload。 */
     private static String escapeJson(String s) {
         if (s == null) return "";
         return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r");
+    }
+
+    private static String safeLogValue(String value) {
+        if (value == null || value.isBlank()) return "<blank>";
+        return value.replaceAll("[^A-Za-z0-9_.:-]", "_");
     }
 }

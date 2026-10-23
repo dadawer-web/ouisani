@@ -23,6 +23,12 @@ public class A2aMessage {
     private final String payload;
     private final long timestamp;
     private final String replyTo; // 回复的消息 ID
+    /** Explicit transport schema version. */
+    private final String schemaVersion;
+    /** Stable idempotency key for the remote transport event. */
+    private final String eventId;
+    /** Run scope required for structured task/result messages. */
+    private final String runId;
 
     public A2aMessage(A2aProtocol.MessageType type, String senderNodeId, String senderAgentId,
                       String targetNodeId, String targetAgentId, String payload) {
@@ -33,6 +39,15 @@ public class A2aMessage {
     public A2aMessage(String messageId, A2aProtocol.MessageType type, String senderNodeId,
                       String senderAgentId, String targetNodeId, String targetAgentId,
                       String payload, String replyTo, long timestamp) {
+        this(messageId, type, senderNodeId, senderAgentId, targetNodeId, targetAgentId,
+                payload, replyTo, timestamp, A2aProtocol.PROTOCOL_VERSION, messageId, null);
+    }
+
+    /** Full transport constructor used by the structured remote boundary. */
+    public A2aMessage(String messageId, A2aProtocol.MessageType type, String senderNodeId,
+                      String senderAgentId, String targetNodeId, String targetAgentId,
+                      String payload, String replyTo, long timestamp,
+                      String schemaVersion, String eventId, String runId) {
         this.messageId = messageId;
         this.type = type;
         this.senderNodeId = senderNodeId;
@@ -42,6 +57,16 @@ public class A2aMessage {
         this.payload = payload;
         this.replyTo = replyTo;
         this.timestamp = timestamp;
+        this.schemaVersion = schemaVersion;
+        this.eventId = eventId;
+        this.runId = runId;
+    }
+
+    /** Return a copy with explicit remote transport context. */
+    public A2aMessage withTransportContext(String schemaVersion, String eventId, String runId) {
+        return new A2aMessage(messageId, type, senderNodeId, senderAgentId,
+                targetNodeId, targetAgentId, payload, replyTo, timestamp,
+                schemaVersion, eventId, runId);
     }
 
     // ── 序列化/反序列化 ──
@@ -58,7 +83,10 @@ public class A2aMessage {
                     .put("targetAgentId", targetAgentId)
                     .put("payload", payload)
                     .put("replyTo", replyTo)
-                    .put("timestamp", timestamp));
+                    .put("timestamp", timestamp)
+                    .put("schemaVersion", schemaVersion)
+                    .put("eventId", eventId)
+                    .put("runId", runId));
         } catch (Exception e) {
             return "{}";
         }
@@ -76,7 +104,11 @@ public class A2aMessage {
                     node.path("targetAgentId").asText(),
                     node.path("payload").asText(),
                     node.path("replyTo").asText(null),
-                    node.path("timestamp").asLong()
+                    node.path("timestamp").asLong(),
+                    node.has("schemaVersion") ? node.path("schemaVersion").asText() : null,
+                    node.has("eventId") ? node.path("eventId").asText() : null,
+                    node.has("runId") && !node.get("runId").isNull()
+                            ? node.path("runId").asText() : null
             );
         } catch (Exception e) {
             return null;
@@ -95,7 +127,10 @@ public class A2aMessage {
                 this.senderAgentId,
                 replyPayload,
                 this.messageId,
-                System.currentTimeMillis()
+                System.currentTimeMillis(),
+                this.schemaVersion,
+                UUID.randomUUID().toString(),
+                this.runId
         );
     }
 
@@ -109,4 +144,24 @@ public class A2aMessage {
     public String getPayload() { return payload; }
     public String getReplyTo() { return replyTo; }
     public long getTimestamp() { return timestamp; }
+    public String getSchemaVersion() { return schemaVersion; }
+    public String getEventId() { return eventId; }
+    public String getRunId() { return runId; }
+
+    /**
+     * Stable, transport-independent material for the trust-anchor HMAC.  The
+     * signature itself is carried in an HTTP header and is never serialized
+     * into the canonical message payload.
+     */
+    String signingMaterial() {
+        return String.join("\n",
+                value(schemaVersion), value(eventId), value(runId), value(messageId),
+                type == null ? "" : type.name(), value(senderNodeId), value(senderAgentId),
+                value(targetNodeId), value(targetAgentId), value(replyTo), Long.toString(timestamp),
+                value(payload));
+    }
+
+    private static String value(String value) {
+        return value == null ? "" : value;
+    }
 }

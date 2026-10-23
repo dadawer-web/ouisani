@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.ouisani.aios.core.controlplane.domain.evidence.EvidenceSanitizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -79,6 +80,22 @@ public final class ModalRestExecutor implements RemoteExecutor {
 
     @Override
     public RemoteResult execute(RemoteExecutorConfig config, String command, String workingDir) {
+        // The old RemoteExecutor port has no ActionEnvelope, delegation, policy,
+        // approval or evidence context.  Keeping its historical HTTP behavior
+        // would be a remote side-effect bypass, so the compatibility facade is
+        // deliberately fail-closed.  GovernedRemoteExecutor is the only
+        // production entry that may call executeTransport.
+        log.warn("[ModalRestExecutor] reason=governance_context_required type=modal-rest");
+        return RemoteResult.configError("governance context required");
+    }
+
+    /**
+     * The transport leaf used only after GovernedToolExecutor has completed
+     * identity, delegation, policy, approval, digest and idempotency checks.
+     * Package visibility prevents callers in unrelated packages from treating
+     * this as a second public execution API.
+     */
+    RemoteResult executeTransport(RemoteExecutorConfig config, String command, String workingDir) {
         if (config == null) return RemoteResult.configError("config is null");
         if (command == null || command.isBlank()) return RemoteResult.configError("command is empty");
         if (config.modalAppPath() == null || config.modalAppPath().isBlank()) {
@@ -99,8 +116,8 @@ public final class ModalRestExecutor implements RemoteExecutor {
         }
 
         long start = System.currentTimeMillis();
-        log.info("[ModalRestExecutor] POST: endpoint={}, fn={}, cmd={}",
-                config.modalAppPath(), config.modalFunctionName(), command);
+        log.info("[ModalRestExecutor] POST: endpoint={}, fn={}",
+                safeEndpoint(config.modalAppPath()), config.modalFunctionName());
 
         try {
             HttpResponse<String> resp = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
@@ -111,24 +128,28 @@ public final class ModalRestExecutor implements RemoteExecutor {
             if (status >= 200 && status < 300) {
                 String parsed = parseResponseBody(body);
                 log.info("[ModalRestExecutor] 成功 status={} ({}ms): endpoint={}",
-                        status, elapsed, config.modalAppPath());
+                        status, elapsed, safeEndpoint(config.modalAppPath()));
                 return RemoteResult.success(parsed, elapsed);
             }
 
-            log.warn("[ModalRestExecutor] 非 2xx status={} ({}ms): endpoint={}, body={}",
-                    status, elapsed, config.modalAppPath(), body);
-            return new RemoteResult(status, body, body, elapsed, false,
-                    "HTTP " + status + (body.isBlank() ? "" : ": " + body.trim()));
+            log.warn("[ModalRestExecutor] 非 2xx status={} ({}ms): endpoint={}",
+                    status, elapsed, safeEndpoint(config.modalAppPath()));
+            String safeBody = EvidenceSanitizer.redact(body);
+            return new RemoteResult(status, safeBody, safeBody, elapsed, false,
+                    "HTTP " + status + (safeBody.isBlank() ? "" : ": " + safeBody.trim()));
         } catch (HttpTimeoutException e) {
             long elapsed = System.currentTimeMillis() - start;
-            log.warn("[ModalRestExecutor] 超时 ({}ms): endpoint={}", elapsed, config.modalAppPath());
+            log.warn("[ModalRestExecutor] 超时 ({}ms): endpoint={}", elapsed,
+                    safeEndpoint(config.modalAppPath()));
             return RemoteResult.timeout(elapsed);
         } catch (Exception e) {
             long elapsed = System.currentTimeMillis() - start;
-            log.warn("[ModalRestExecutor] 异常 ({}ms): endpoint={}, err={}",
-                    elapsed, config.modalAppPath(), e.getMessage());
-            return new RemoteResult(-1, "", e.getMessage() == null ? "" : e.getMessage(),
-                    elapsed, false, "request failed: " + e.getMessage());
+            log.warn("[ModalRestExecutor] 异常 ({}ms): endpoint={}, class={}",
+                    elapsed, safeEndpoint(config.modalAppPath()), e.getClass().getSimpleName());
+            String safeMessage = EvidenceSanitizer.redact(
+                    e.getMessage() == null ? "request failed" : e.getMessage());
+            return new RemoteResult(-1, "", safeMessage, elapsed, false,
+                    "request failed: " + safeMessage);
         }
     }
 
@@ -214,5 +235,9 @@ public final class ModalRestExecutor implements RemoteExecutor {
             }
         }
         return "";
+    }
+
+    private static String safeEndpoint(String endpoint) {
+        return endpoint == null ? "<missing>" : EvidenceSanitizer.redact(endpoint);
     }
 }

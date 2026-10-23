@@ -1,8 +1,7 @@
 package com.ouisani.aios.core.team;
 
-import com.ouisani.aios.core.network.EventBus;
 import com.ouisani.aios.core.telemetry.TelemetryService;
-import com.ouisani.aios.user.sdk.AbstractAgent;
+import com.ouisani.aios.core.controlplane.domain.message.AgentMessageEnvelope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,15 +46,46 @@ public class TeamManager {
     /** Generation 批量任务追踪器 — 借鉴 Apix 的 generation_tasks 机制 */
     private final GenerationTracker generationTracker = new GenerationTracker();
 
+    /**
+     * Composition-owned canonical termination boundary.  The legacy
+     * singleton remains source-compatible, but it must never create a
+     * POISON_PILL from only a team name and a display/legacy agent id.
+     */
+    private volatile TeamTerminationMessageSender canonicalTerminationSender;
+
+    /** Composition-owned canonical shutdown-request boundary. */
+    private volatile TeamShutdownRequestMessageSender canonicalShutdownRequestSender;
+
+    /** Composition-owned canonical shutdown-approval boundary. */
+    private volatile TeamShutdownApprovalMessageSender canonicalShutdownApprovalSender;
+
+    /** Composition-owned canonical shutdown-rejection boundary. */
+    private volatile TeamShutdownRejectionMessageSender canonicalShutdownRejectionSender;
+
+    /** Explicit compatibility boundary for the old team event channels. */
+    private final TeamEventPublisher eventPublisher;
+
     private TeamManager() {
-        // 设置 Generation 完成回调：通过 EventBus 广播，Lead Agent 可订阅以查询结果
+        this(new LegacyTeamEventBusPublisher());
+    }
+
+    TeamManager(TeamEventPublisher eventPublisher) {
+        this.eventPublisher = Objects.requireNonNull(eventPublisher,
+                "team event publisher must not be null");
+
+        // 设置 Generation 完成回调：通过显式事件边界广播，Lead Agent 可订阅以查询结果
         generationTracker.setOnGenerationCompleted((generationId, historyId) -> {
             String payload = String.format(
                     "{\"eventType\":\"GENERATION_COMPLETED\", \"generationId\":\"%s\", \"historyId\":\"%s\", \"timestamp\":%d}",
                     generationId, historyId != null ? historyId : "", System.currentTimeMillis());
-            EventBus.instance().broadcast(EVENT_GENERATION_COMPLETED, payload);
+            eventPublisher.publish(EVENT_GENERATION_COMPLETED, payload);
             log.info("[TeamManager] Generation 已完成: gen={}, history={}", generationId, historyId);
         });
+    }
+
+    /** Package-private fixture seam; production composition continues using the singleton. */
+    static TeamManager forTesting(TeamEventPublisher eventPublisher) {
+        return new TeamManager(eventPublisher);
     }
 
     public static TeamManager instance() {
@@ -115,9 +145,27 @@ public class TeamManager {
     }
 
     /**
-     * 删除团队 — 拆除所有状态。
+     * Deletes a team through the canonical termination boundary.
+     *
+     * @deprecated The old signature does not carry a Run, AgentInstance,
+     *             Delegation, sequence or Evidence context and is therefore
+     *             intentionally fail-closed.
      */
+    @Deprecated
     public void deleteTeam(String teamName, String requesterId) {
+        throw new IllegalStateException("TEAM_DELETE_CANONICAL_CONTEXT_REQUIRED");
+    }
+
+    /**
+     * Deletes a team after every member termination has been accepted by the
+     * composition-owned canonical message boundary.  The manager performs
+     * only team-state validation and removal; it never looks up an Agent or
+     * writes a legacy Mailbox on this path.
+     */
+    public void deleteTeamWithCanonicalContext(
+            String teamName,
+            String requesterId,
+            TeamTerminationMessageSender.CanonicalTerminationContext context) {
         TeamState team = activeTeams.get(teamName);
         if (team == null) {
             throw new IllegalStateException("Team '" + teamName + "' not found");
@@ -126,20 +174,210 @@ public class TeamManager {
             throw new SecurityException("Only the lead can delete the team");
         }
 
-        // 向所有成员发送 POISON_PILL
-        for (String memberId : team.members().keySet()) {
-            AbstractAgent agent = TeamRegistry.getInstance().findAgent(memberId);
-            if (agent != null) {
-                agent.getMailbox().deliver(new MailMessage("TeamManager", memberId,
-                        MailMessage.MessageType.POISON_PILL, "Team '" + teamName + "' disbanded"));
-            }
+        validateTerminationContext(team, requesterId, context);
+        TeamTerminationMessageSender sender = canonicalTerminationSender;
+        if (sender == null) {
+            throw new IllegalStateException("TEAM_DELETE_CANONICAL_SENDER_NOT_MOUNTED");
+        }
+        TeamTerminationMessageSender.DeliveryResult delivery = sender.deliver(
+                team, requesterId, context);
+        if (delivery == null || !delivery.accepted()) {
+            String reason = delivery == null || delivery.reasonCode().isBlank()
+                    ? "TEAM_DELETE_CANONICAL_DELIVERY_REJECTED" : delivery.reasonCode();
+            throw new IllegalStateException(reason);
         }
 
-        activeTeams.remove(teamName);
+        if (!activeTeams.remove(teamName, team)) {
+            throw new IllegalStateException("TEAM_DELETE_STATE_CHANGED");
+        }
 
         broadcastTeamEvent("TEAM_DELETED", teamName, requesterId, "Team disbanded");
 
         log.info("[TeamManager] Team '{}' deleted by {}", teamName, requesterId);
+    }
+
+    /** Installs the explicitly composed canonical termination boundary. */
+    public synchronized void installCanonicalTerminationSender(
+            TeamTerminationMessageSender sender) {
+        canonicalTerminationSender = Objects.requireNonNull(sender,
+                "canonical termination sender must not be null");
+    }
+
+    /** Clears only the sender owned by the caller's composition. */
+    public synchronized void clearCanonicalTerminationSender(
+            TeamTerminationMessageSender sender) {
+        if (canonicalTerminationSender == sender) canonicalTerminationSender = null;
+    }
+
+    private static void validateTerminationContext(
+            TeamState team,
+            String requesterId,
+            TeamTerminationMessageSender.CanonicalTerminationContext context) {
+        if (context == null) {
+            throw new IllegalStateException("TEAM_DELETE_CANONICAL_CONTEXT_REQUIRED");
+        }
+        if (!Set.copyOf(team.members().keySet()).equals(context.targetIds())) {
+            throw new IllegalStateException("TEAM_DELETE_CANONICAL_TARGETS_INVALID");
+        }
+        for (Map.Entry<String, AgentMessageEnvelope> entry : context.messages().entrySet()) {
+            AgentMessageEnvelope message = entry.getValue();
+            if (message.fromAgentInstanceId() == null
+                    || !requesterId.equals(message.fromAgentInstanceId().value())) {
+                throw new IllegalStateException("TEAM_DELETE_CANONICAL_SOURCE_INVALID");
+            }
+            if (message.delegationId() == null) {
+                throw new IllegalStateException("TEAM_DELETE_CANONICAL_DELEGATION_REQUIRED");
+            }
+        }
+    }
+
+    /**
+     * Requests a team shutdown after the canonical QUESTION has been
+     * accepted and projected by the composition-owned sender.
+     */
+    public void requestShutdownWithCanonicalContext(
+            String teamName,
+            String requesterId,
+            AgentMessageEnvelope message) {
+        TeamState team = getTeamOrThrow(teamName);
+        assertMember(team, requesterId);
+
+        validateShutdownRequestContext(team, requesterId, message);
+        TeamShutdownRequestMessageSender sender = canonicalShutdownRequestSender;
+        if (sender == null) {
+            throw new IllegalStateException("TEAM_SHUTDOWN_CANONICAL_SENDER_NOT_MOUNTED");
+        }
+        TeamShutdownRequestMessageSender.DeliveryResult delivery = sender.deliver(
+                team, requesterId, message);
+        if (delivery == null || !delivery.accepted()) {
+            String reason = delivery == null || delivery.reasonCode().isBlank()
+                    ? "TEAM_SHUTDOWN_CANONICAL_DELIVERY_REJECTED" : delivery.reasonCode();
+            throw new IllegalStateException(reason);
+        }
+
+        // The message fact is the durable request.  Keep the legacy manager
+        // state unchanged until the lead's approval path is migrated.
+        log.info("[TeamManager] Shutdown requested for team '{}' by {}",
+                teamName, requesterId);
+    }
+
+    /** Installs the explicitly composed canonical shutdown-request boundary. */
+    public synchronized void installCanonicalShutdownRequestSender(
+            TeamShutdownRequestMessageSender sender) {
+        canonicalShutdownRequestSender = Objects.requireNonNull(sender,
+                "canonical shutdown request sender must not be null");
+    }
+
+    /** Clears only the shutdown sender owned by the caller's composition. */
+    public synchronized void clearCanonicalShutdownRequestSender(
+            TeamShutdownRequestMessageSender sender) {
+        if (canonicalShutdownRequestSender == sender) canonicalShutdownRequestSender = null;
+    }
+
+    /**
+     * Approves a previously persisted canonical shutdown request and removes
+     * the team only after the canonical termination boundary accepts every
+     * member signal.
+     */
+    public void approveShutdownWithCanonicalContext(
+            String teamName,
+            String leadId,
+            com.ouisani.aios.core.controlplane.domain.common.StableId requestMessageId,
+            AgentMessageEnvelope approvalMessage) {
+        TeamState team = getTeamOrThrow(teamName);
+        if (!team.leadAgentId().equals(leadId)) {
+            throw new SecurityException("Only the lead can approve shutdown");
+        }
+        TeamShutdownApprovalMessageSender sender = canonicalShutdownApprovalSender;
+        if (sender == null) {
+            throw new IllegalStateException("TEAM_SHUTDOWN_APPROVAL_CANONICAL_SENDER_NOT_MOUNTED");
+        }
+        TeamShutdownApprovalMessageSender.DeliveryResult delivery = sender.approve(
+                team, leadId, requestMessageId, approvalMessage);
+        if (delivery == null || !delivery.accepted()) {
+            String reason = delivery == null || delivery.reasonCode().isBlank()
+                    ? "TEAM_SHUTDOWN_APPROVAL_REJECTED" : delivery.reasonCode();
+            throw new IllegalStateException(reason);
+        }
+        if (!activeTeams.remove(teamName, team)) {
+            throw new IllegalStateException("TEAM_SHUTDOWN_STATE_CHANGED");
+        }
+        broadcastTeamEvent("TEAM_DELETED", teamName, leadId, "Team disbanded");
+        log.info("[TeamManager] Team '{}' shutdown approved by {}", teamName, leadId);
+    }
+
+    /** Installs the explicitly composed canonical shutdown-approval boundary. */
+    public synchronized void installCanonicalShutdownApprovalSender(
+            TeamShutdownApprovalMessageSender sender) {
+        canonicalShutdownApprovalSender = Objects.requireNonNull(sender,
+                "canonical shutdown approval sender must not be null");
+    }
+
+    /** Clears only the shutdown-approval sender owned by the caller's composition. */
+    public synchronized void clearCanonicalShutdownApprovalSender(
+            TeamShutdownApprovalMessageSender sender) {
+        if (canonicalShutdownApprovalSender == sender) canonicalShutdownApprovalSender = null;
+    }
+
+    /**
+     * Rejects a previously persisted canonical shutdown request.  The
+     * canonical sender records the structured decision and compatibility
+     * projection; this method never mutates team membership.
+     */
+    public void rejectShutdownWithCanonicalContext(
+            String teamName,
+            String leadId,
+            com.ouisani.aios.core.controlplane.domain.common.StableId requestMessageId,
+            AgentMessageEnvelope rejectionMessage) {
+        TeamState team = getTeamOrThrow(teamName);
+        if (!team.leadAgentId().equals(leadId)) {
+            throw new SecurityException("Only the lead can reject shutdown");
+        }
+        TeamShutdownRejectionMessageSender sender = canonicalShutdownRejectionSender;
+        if (sender == null) {
+            throw new IllegalStateException("TEAM_SHUTDOWN_REJECTION_CANONICAL_SENDER_NOT_MOUNTED");
+        }
+        TeamShutdownRejectionMessageSender.DeliveryResult delivery = sender.reject(
+                team, leadId, requestMessageId, rejectionMessage);
+        if (delivery == null || !delivery.accepted()) {
+            String reason = delivery == null || delivery.reasonCode().isBlank()
+                    ? "TEAM_SHUTDOWN_REJECTION_REJECTED" : delivery.reasonCode();
+            throw new IllegalStateException(reason);
+        }
+        log.info("[TeamManager] Team '{}' shutdown rejected by {}", teamName, leadId);
+    }
+
+    /** Installs the explicitly composed canonical shutdown-rejection boundary. */
+    public synchronized void installCanonicalShutdownRejectionSender(
+            TeamShutdownRejectionMessageSender sender) {
+        canonicalShutdownRejectionSender = Objects.requireNonNull(sender,
+                "canonical shutdown rejection sender must not be null");
+    }
+
+    /** Clears only the shutdown-rejection sender owned by the caller's composition. */
+    public synchronized void clearCanonicalShutdownRejectionSender(
+            TeamShutdownRejectionMessageSender sender) {
+        if (canonicalShutdownRejectionSender == sender) canonicalShutdownRejectionSender = null;
+    }
+
+    private static void validateShutdownRequestContext(
+            TeamState team,
+            String requesterId,
+            AgentMessageEnvelope message) {
+        if (message == null) {
+            throw new IllegalStateException("TEAM_SHUTDOWN_CANONICAL_CONTEXT_REQUIRED");
+        }
+        if (message.fromAgentInstanceId() == null
+                || !requesterId.equals(message.fromAgentInstanceId().value())) {
+            throw new IllegalStateException("TEAM_SHUTDOWN_CANONICAL_SOURCE_INVALID");
+        }
+        if (message.toAgentInstanceId() == null
+                || !team.leadAgentId().equals(message.toAgentInstanceId().value())) {
+            throw new IllegalStateException("TEAM_SHUTDOWN_CANONICAL_TARGET_INVALID");
+        }
+        if (message.delegationId() == null) {
+            throw new IllegalStateException("TEAM_SHUTDOWN_CANONICAL_DELEGATION_REQUIRED");
+        }
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -147,38 +385,22 @@ public class TeamManager {
     // ════════════════════════════════════════════════════════════════
 
     /**
-     * 发送团队消息 — 点对点或广播。
+     * 发送团队消息 — 保留源兼容签名，但不再执行 legacy Mailbox 投递。
      *
+     * <p>带有 Run、AgentInstance、Delegation、Capability、Resource Scope、sequence
+     * 和 Evidence 的消息必须通过 canonical {@code SendMessageTool} /
+     * {@code AgentMessageService}。这个旧入口没有足够上下文，因此在查找成员或
+     * 修改任何 Mailbox 之前拒绝。</p>
+     *
+     * @deprecated use the canonical structured message boundary
      * @param teamName  团队名
      * @param senderId  发送者
      * @param targetId  接收者（"*" 表示广播）
      * @param content   消息内容
      */
+    @Deprecated
     public void sendMessage(String teamName, String senderId, String targetId, String content) {
-        TeamState team = getTeamOrThrow(teamName);
-        assertMember(team, senderId);
-
-        if ("*".equals(targetId)) {
-            // 广播
-            for (String memberId : team.members().keySet()) {
-                if (!memberId.equals(senderId)) {
-                    dispatchMessage(senderId, memberId, content);
-                }
-            }
-            log.debug("[TeamManager] Broadcast from {} in team {}", senderId, teamName);
-        } else {
-            // 点对点
-            assertMember(team, targetId);
-            dispatchMessage(senderId, targetId, content);
-        }
-    }
-
-    private void dispatchMessage(String senderId, String targetId, String content) {
-        AbstractAgent target = TeamRegistry.getInstance().findAgent(targetId);
-        if (target != null) {
-            target.getMailbox().deliver(new MailMessage(senderId, targetId,
-                    MailMessage.MessageType.STATUS_UPDATE, content));
-        }
+        throw new IllegalStateException("TEAM_MESSAGE_CANONICAL_DELIVERY_REQUIRED");
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -187,10 +409,23 @@ public class TeamManager {
 
     /**
      * 创建团队任务。
+     *
+     * @deprecated Assigned tasks must use
+     * {@link #createTaskWithAssignmentDelivery(String, String, String, String, String,
+     * TaskAssignmentDelivery)} so that a canonical TASK_HANDOFF, delegation,
+     * Run scope and idempotency boundary are present.  The legacy overload
+     * still supports an unassigned task because that operation has no mailbox
+     * side effect; an assigned task is rejected before any task or mailbox
+     * mutation.
      */
+    @Deprecated
     public TeamTask createTask(String teamName, String creatorId, String description, String assigneeId) {
         TeamState team = getTeamOrThrow(teamName);
         assertMember(team, creatorId);
+
+        if (assigneeId != null && !assigneeId.isBlank() && !"unassigned".equals(assigneeId)) {
+            throw new IllegalStateException("TEAM_TASK_CANONICAL_DELIVERY_REQUIRED");
+        }
 
         TeamTask task = new TeamTask(
                 "task_" + UUID.randomUUID().toString().substring(0, 8),
@@ -205,20 +440,95 @@ public class TeamManager {
             team.tasks().add(task);
         }
 
-        // 如果指定了执行者，发送任务分配邮件
-        if (assigneeId != null && !"unassigned".equals(assigneeId)) {
-            AbstractAgent assignee = TeamRegistry.getInstance().findAgent(assigneeId);
-            if (assignee != null) {
-                assignee.getMailbox().deliver(new MailMessage(creatorId, assigneeId,
-                        MailMessage.MessageType.TASK_ASSIGN, task));
-            }
-        }
-
         broadcastTeamEvent("TASK_CREATED", teamName, creatorId,
                 "Task '" + task.taskId() + "' created: " + description);
 
         log.info("[TeamManager] 任务已在团队中创建 '{}' in team '{}' by {}", task.taskId(), teamName, creatorId);
         return task;
+    }
+
+    /**
+     * Creates a task while letting a caller supply the assignment delivery
+     * boundary.  This overload is used by the canonical control-plane
+     * adapter; it never looks up an in-process Agent or writes a legacy
+     * mailbox.  The original method above remains a source-compatible legacy
+     * path for callers that have not migrated yet.
+     *
+     * <p>The stable task id is the idempotency key for the migrated path.  A
+     * retry with the same id and the same task fields returns the existing
+     * task without delivering a second assignment.</p>
+     */
+    public TeamTask createTaskWithAssignmentDelivery(String teamName,
+                                                     String creatorId,
+                                                     String description,
+                                                     String assigneeId,
+                                                     String stableTaskId,
+                                                     TaskAssignmentDelivery delivery) {
+        TeamState team = getTeamOrThrow(teamName);
+        assertMember(team, creatorId);
+        if (stableTaskId == null || stableTaskId.isBlank()) {
+            throw new IllegalArgumentException("stable task id is required");
+        }
+
+        String effectiveAssignee = assigneeId != null ? assigneeId : "unassigned";
+        if (!"unassigned".equals(effectiveAssignee)) {
+            assertMember(team, effectiveAssignee);
+        }
+        synchronized (team.tasks()) {
+            for (TeamTask existing : team.tasks()) {
+                if (stableTaskId.equals(existing.taskId())) {
+                    if (!Objects.equals(existing.description(), description)
+                            || !Objects.equals(existing.assigneeId(), effectiveAssignee)
+                            || !Objects.equals(existing.creatorId(), creatorId)) {
+                        throw new IllegalStateException("TEAM_TASK_ID_CONFLICT");
+                    }
+                    return existing;
+                }
+            }
+        }
+
+        TeamTask task = new TeamTask(
+                stableTaskId,
+                description,
+                effectiveAssignee,
+                creatorId,
+                TaskStatus.PENDING,
+                System.currentTimeMillis()
+        );
+
+        if (!"unassigned".equals(effectiveAssignee)) {
+            if (delivery == null) {
+                throw new IllegalStateException("TEAM_TASK_CANONICAL_DELIVERY_REQUIRED");
+            }
+            if (!delivery.deliver(task)) {
+                throw new IllegalStateException("TEAM_TASK_CANONICAL_DELIVERY_REJECTED");
+            }
+        }
+
+        synchronized (team.tasks()) {
+            for (TeamTask existing : team.tasks()) {
+                if (stableTaskId.equals(existing.taskId())) {
+                    if (!Objects.equals(existing.description(), description)
+                            || !Objects.equals(existing.assigneeId(), effectiveAssignee)
+                            || !Objects.equals(existing.creatorId(), creatorId)) {
+                        throw new IllegalStateException("TEAM_TASK_ID_CONFLICT");
+                    }
+                    return existing;
+                }
+            }
+            team.tasks().add(task);
+        }
+
+        broadcastTeamEvent("TASK_CREATED", teamName, creatorId,
+                "Task '" + task.taskId() + "' created: " + description);
+        log.info("[TeamManager] canonical task created '{}' in team '{}' by {}",
+                task.taskId(), teamName, creatorId);
+        return task;
+    }
+
+    @FunctionalInterface
+    public interface TaskAssignmentDelivery {
+        boolean deliver(TeamTask task);
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -421,43 +731,37 @@ public class TeamManager {
 
     /**
      * 请求关闭团队 — 成员或 Lead 发起。
+     *
+     * @deprecated The old signature cannot carry canonical Run, AgentInstance
+     *             or Delegation context and is intentionally fail-closed.
      */
+    @Deprecated
     public void requestShutdown(String teamName, String requesterId, String reason) {
-        TeamState team = getTeamOrThrow(teamName);
-        assertMember(team, requesterId);
-
-        // 通知 Lead
-        AbstractAgent lead = TeamRegistry.getInstance().findAgent(team.leadAgentId());
-        if (lead != null) {
-            lead.getMailbox().deliver(new MailMessage(requesterId, team.leadAgentId(),
-                    MailMessage.MessageType.QUESTION,
-                    "Shutdown request: " + reason));
-        }
-
-        log.info("[TeamManager] Shutdown requested for team '{}' by {}: {}", teamName, requesterId, reason);
+        throw new IllegalStateException("TEAM_SHUTDOWN_CANONICAL_CONTEXT_REQUIRED");
     }
 
     /**
      * 批准关闭团队。
+     *
+     * @deprecated The old signature cannot identify the canonical request,
+     *             Run, AgentInstance, Delegation or Evidence chain and is
+     *             intentionally fail-closed.
      */
+    @Deprecated
     public void approveShutdown(String teamName, String leadId) {
-        TeamState team = getTeamOrThrow(teamName);
-        if (!team.leadAgentId().equals(leadId)) {
-            throw new SecurityException("Only the lead can approve shutdown");
-        }
-        deleteTeam(teamName, leadId);
+        throw new IllegalStateException("TEAM_SHUTDOWN_APPROVAL_CANONICAL_CONTEXT_REQUIRED");
     }
 
     /**
      * 拒绝关闭团队。
+     *
+     * @deprecated The old signature cannot identify the canonical request,
+     *             Run, AgentInstance, Delegation or Evidence chain and is
+     *             intentionally fail-closed.
      */
+    @Deprecated
     public void rejectShutdown(String teamName, String leadId, String reason) {
-        TeamState team = getTeamOrThrow(teamName);
-        if (!team.leadAgentId().equals(leadId)) {
-            throw new SecurityException("Only the lead can reject shutdown");
-        }
-        // 广播拒绝原因
-        sendMessage(teamName, leadId, "*", "Shutdown rejected: " + reason);
+        throw new IllegalStateException("TEAM_SHUTDOWN_REJECTION_CANONICAL_CONTEXT_REQUIRED");
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -524,7 +828,7 @@ public class TeamManager {
                     message.replace("\"", "'").replace("\n", " "),
                     System.currentTimeMillis()
             );
-            EventBus.instance().broadcast("sys.telemetry.events", payload);
+            eventPublisher.publish("sys.telemetry.events", payload);
         } catch (Exception ignore) {}
     }
 

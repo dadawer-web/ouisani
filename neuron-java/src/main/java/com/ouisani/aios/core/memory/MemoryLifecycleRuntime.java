@@ -1,6 +1,7 @@
 package com.ouisani.aios.core.memory;
 
 import com.google.gson.JsonObject;
+import com.ouisani.aios.core.controlplane.application.LegacyVersionedMemoryStoreRecallGateway;
 import com.ouisani.aios.core.ipc.MemoryAccessContext;
 import com.ouisani.aios.core.memory.MemoryLifecyclePipeline.LifecycleResult;
 import com.ouisani.aios.core.memory.MemoryLifecyclePipeline.QueueStats;
@@ -33,6 +34,11 @@ public final class MemoryLifecycleRuntime {
     private static volatile MemoryCaptureHook captureHook;
     private static volatile MemoryRecallHook recallHook;
     private static volatile GovernedMemoryBridge bridge;
+    /**
+     * Composition-owned migration boundary for the one legacy recall entry.
+     * When present, recall must not initialize or read the legacy VMS path.
+     */
+    private static volatile LegacyVersionedMemoryStoreRecallGateway canonicalRecallGateway;
     private static volatile MemoryRecallHook.RecallOptions recallOptions =
             MemoryRecallHook.RecallOptions.defaults();
     private static final ConcurrentMap<String, MemoryRecallHook.RecallResult> ACTIVE_RECALLS =
@@ -83,6 +89,26 @@ public final class MemoryLifecycleRuntime {
     /** The governed bridge used by Agent turn/tool adapters. */
     public static GovernedMemoryBridge bridge() {
         return bridge;
+    }
+
+    /** Mount the canonical replacement for the legacy VersionedMemoryStore recall entry. */
+    public static synchronized void configureCanonicalRecallGateway(
+            LegacyVersionedMemoryStoreRecallGateway gateway) {
+        canonicalRecallGateway = java.util.Objects.requireNonNull(gateway,
+                "canonical memory recall gateway must not be null");
+    }
+
+    /** Clear only the gateway owned by the supplied composition. */
+    public static synchronized void clearCanonicalRecallGateway(
+            LegacyVersionedMemoryStoreRecallGateway gateway) {
+        if (gateway != null && canonicalRecallGateway == gateway) {
+            canonicalRecallGateway = null;
+        }
+    }
+
+    /** Whether the legacy VersionedMemoryStore recall entry is currently migrated. */
+    public static boolean isCanonicalRecallGatewayMounted() {
+        return canonicalRecallGateway != null;
     }
 
     /**
@@ -181,6 +207,14 @@ public final class MemoryLifecycleRuntime {
             String tenantId, String workflowId, String sessionId,
             String agentId, String query, String turnId,
             MemoryAssetLoadout loadout) {
+        LegacyVersionedMemoryStoreRecallGateway canonical = canonicalRecallGateway;
+        if (canonical != null) {
+            MemoryRecallHook.RecallResult migrated = canonical.recall(
+                    tenantId, workflowId, sessionId, agentId, query, loadout);
+            if (turnId != null && !turnId.isBlank()) trackRecall(turnId, migrated);
+            return migrated;
+        }
+
         MemoryRecallHook.RecallResult result;
         try {
             MemoryAssetRegistry.global().ensureChatMemory(agentId, tenantId);
@@ -235,6 +269,7 @@ public final class MemoryLifecycleRuntime {
             captureHook = null;
             recallHook = null;
             bridge = null;
+            canonicalRecallGateway = null;
             recallOptions = MemoryRecallHook.RecallOptions.defaults();
             ACTIVE_RECALLS.clear();
             if (current != null) current.close();

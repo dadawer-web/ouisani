@@ -8,7 +8,10 @@ import com.ouisani.aios.core.memory.MemoryLifecycleRuntime;
 import com.ouisani.aios.core.memory.MemoryRecallHook;
 import com.ouisani.aios.core.memory.MemoryManager;
 import com.ouisani.aios.core.ipc.MemoryAccessContext;
-import com.ouisani.aios.core.mcp.McpClientRegistry;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ouisani.aios.core.mcp.GovernedMcpHttpTransport;
+import com.ouisani.aios.core.mcp.McpToolExecutionContext;
 import com.ouisani.aios.core.observability.UpstreamMeta;
 import com.ouisani.aios.core.observability.UpstreamMetaHook;
 import com.ouisani.aios.core.plugin.AgentToolContext;
@@ -29,6 +32,8 @@ import com.ouisani.aios.core.syscall.schema.StoragePayload;
 import com.ouisani.aios.core.syscall.schema.SyscallPayload;
 import com.ouisani.aios.core.syscall.schema.ToolPayload;
 import com.ouisani.aios.core.telemetry.SemanticEtw;
+import com.ouisani.aios.core.tool.McpTool;
+import com.ouisani.aios.core.tool.ToolContext;
 import com.ouisani.aios.core.trace.TraceSpan;
 import com.ouisani.aios.core.trace.TracingManager;
 import com.ouisani.aios.vfs.DeviceOfflineException;
@@ -64,6 +69,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class SyscallDispatcher {
 
     private static final Logger log = LoggerFactory.getLogger(SyscallDispatcher.class);
+    private static final ObjectMapper MCP_ARGUMENTS_MAPPER = new ObjectMapper();
 
     private static final class Holder {
         static final SyscallDispatcher INSTANCE = new SyscallDispatcher();
@@ -83,7 +89,37 @@ public final class SyscallDispatcher {
     /** 幂等性账本 — 写操作去重的最后一道防线。 */
     private final IdempotencyLedger idempotencyLedger = IdempotencyLedger.getInstance();
 
+    /**
+     * Explicit composition for migrated MCP syscall callers.  The map is a
+     * fixed server-to-facade binding; an empty map is intentional fail-closed
+     * compatibility for callers that have not supplied governed composition.
+     */
+    private volatile Map<String, GovernedMcpHttpTransport> governedMcpTransports = Map.of();
+
     private SyscallDispatcher() {}
+
+    /**
+     * Bind the MCP servers that this dispatcher is allowed to address through
+     * the governed transport.  No registry lookup is performed at execution
+     * time.  Passing an empty map disables the migrated MCP syscall path.
+     */
+    public void configureGovernedMcpTransports(
+            Map<String, GovernedMcpHttpTransport> transports) {
+        if (transports == null) {
+            throw new IllegalArgumentException("governed MCP transport bindings must not be null");
+        }
+        transports.forEach((server, facade) -> {
+            if (server == null || server.isBlank()) {
+                throw new IllegalArgumentException("governed MCP server binding is invalid");
+            }
+            if (facade == null) {
+                throw new IllegalArgumentException("governed MCP facade must not be null");
+            }
+        });
+        governedMcpTransports = Map.copyOf(transports);
+        log.info("[Syscall Dispatcher] governed MCP bindings configured: count={}",
+                governedMcpTransports.size());
+    }
 
     public void configure(LlmRouter llmRouter, VfsManager vfsManager, ObjectManager objectManager) {
         this.llmRouter = llmRouter;
@@ -163,6 +199,19 @@ public final class SyscallDispatcher {
      * @return the syscall response
      */
     public SyscallResponse execute(String agentId, SyscallRequest request) {
+        return execute(agentId, request, null);
+    }
+
+    /**
+     * Execute a syscall with an explicit canonical MCP context.
+     *
+     * <p>The context is deliberately request-scoped.  It carries the already
+     * resolved Action/Delegation/Evidence facts; no Run, identity, approval or
+     * policy fact is inferred from dispatcher state.  Non-MCP syscalls ignore
+     * this optional value.</p>
+     */
+    public SyscallResponse execute(String agentId, SyscallRequest request,
+                                   McpToolExecutionContext mcpExecutionContext) {
         long startNanos = System.nanoTime();
 
         String fullAction = request.fullAction();
@@ -266,7 +315,7 @@ public final class SyscallDispatcher {
             response = switch (request.namespace()) {
                 case "llm"     -> routeLlm(agentId, request);
                 case "storage" -> routeStorage(agentId, request);
-                case "tool"    -> routeTool(agentId, request);
+                case "tool"    -> routeTool(agentId, request, mcpExecutionContext);
                 case "memory"  -> routeMemory(agentId, request);
                 default        -> routeLegacy(agentId, request);
             };
@@ -690,7 +739,8 @@ public final class SyscallDispatcher {
         }
     }
 
-    private SyscallResponse routeTool(String agentId, SyscallRequest request) {
+    private SyscallResponse routeTool(String agentId, SyscallRequest request,
+                                      McpToolExecutionContext mcpExecutionContext) {
         SyscallPayload payload = request.payload();
 
         // Strict type check: only ToolPayload is legal in the "tool" namespace
@@ -730,7 +780,7 @@ public final class SyscallDispatcher {
 
             // MCP universal tool bus: external capabilities via Model Context Protocol
             if (isMcpTool(toolName)) {
-                return executeMcpTool(agentId, toolName, args);
+                return executeMcpTool(agentId, toolName, args, mcpExecutionContext);
             }
 
             // RPA physical driver: host GUI actuator and vision
@@ -943,49 +993,61 @@ public final class SyscallDispatcher {
      * Errors are returned as valid SyscallResponse (not exceptions) so
      * the LLM can see the failure and attempt self-repair.
      */
-    private SyscallResponse executeMcpTool(String agentId, String toolName, Map<String, Object> args) {
-        // Parse: mcp.{serverName}.{mcpToolName}
+    private SyscallResponse executeMcpTool(String agentId, String toolName,
+                                           Map<String, Object> args,
+                                           McpToolExecutionContext mcpExecutionContext) {
+        // Parse: mcp.{serverName}.{mcpToolName}.  The legacy two-argument
+        // execute() path supplies no canonical context and is intentionally
+        // denied before any registry or network access.
         String[] parts = toolName.split("\\.", 3);
-        if (parts.length < 3) {
-            return SyscallResponse.fail(
-                    "MCP 工具名格式无效: 期望 'mcp.{serverName}.{toolName}'，实际为 '" + toolName + "'");
+        if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
+            log.warn("[Dispatcher] reason=mcp_tool_name_invalid");
+            return SyscallResponse.fail("MCP_SYSCALL_TOOL_NAME_INVALID");
+        }
+        if (mcpExecutionContext == null) {
+            log.warn("[Dispatcher] reason=mcp_governance_context_required");
+            return SyscallResponse.fail("MCP_SYSCALL_GOVERNANCE_CONTEXT_REQUIRED");
         }
 
         String serverName = parts[1];
         String mcpToolName = parts[2];
-
-        McpClientRegistry registry = McpClientRegistry.getInstance();
-
-        if (!registry.hasServer(serverName)) {
-            return SyscallResponse.fail(
-                    "MCP 服务器 '" + serverName + "' 未注册。可用: " + registry.serverNames());
+        GovernedMcpHttpTransport governed = governedMcpTransports.get(serverName);
+        if (governed == null) {
+            log.warn("[Dispatcher] reason=mcp_governed_server_not_bound");
+            return SyscallResponse.fail("MCP_SYSCALL_GOVERNED_SERVER_NOT_BOUND");
         }
 
-        log.info("[Dispatcher] MCP 路由: agent='{}', server='{}', tool='{}', args={}",
-                agentId, serverName, mcpToolName, args.keySet());
-
         try {
-            Object result = registry.callTool(serverName, mcpToolName, args);
-
-            String resultStr;
-            if (result == null) {
-                resultStr = "";
-            } else if (result instanceof String s) {
-                resultStr = s;
-            } else {
-                resultStr = result.toString();
+            String argumentsJson = MCP_ARGUMENTS_MAPPER.writeValueAsString(
+                    args == null ? Map.of() : args);
+            String message = McpTool.toJsonRpcMessage(
+                    new McpTool.Input(serverName, mcpToolName, argumentsJson),
+                    mcpExecutionContext.action().actionId());
+            ToolContext context = new ToolContext(agentId, null, "");
+            GovernedMcpHttpTransport.ExecutionResult result = governed.execute(
+                    mcpExecutionContext.action(), message, context,
+                    mcpExecutionContext.permissionChecker(),
+                    mcpExecutionContext.delegationContext(),
+                    mcpExecutionContext.evidenceContext());
+            if (!result.success()) {
+                log.warn("[Dispatcher] reason=mcp_governed_call_rejected code={}",
+                        result.reasonCode());
+                return SyscallResponse.fail(
+                        "MCP_SYSCALL_GOVERNED_CALL_REJECTED:" + result.reasonCode());
             }
-
-            log.info("[Dispatcher] MCP 工具 '{}/{}' 对 Agent '{}' 返回成功: resultLen={}",
-                    serverName, mcpToolName, agentId, resultStr.length());
-
-            return SyscallResponse.ok(resultStr);
-        } catch (Exception e) {
-            log.warn("[Dispatcher] MCP 工具 '{}/{}' 对 Agent '{}' 执行失败: {}",
-                    serverName, mcpToolName, agentId, e.getMessage());
-            // Return error as valid SyscallResponse — let the LLM self-repair
-            return SyscallResponse.fail(
-                    "MCP 工具 '" + serverName + "/" + mcpToolName + "' 调用失败: " + e.getMessage());
+            return SyscallResponse.ok(result.mcpResult().message());
+        } catch (JsonProcessingException failure) {
+            log.warn("[Dispatcher] reason=mcp_input_serialization_failed class={}",
+                    failure.getClass().getSimpleName());
+            return SyscallResponse.fail("MCP_SYSCALL_INPUT_INVALID");
+        } catch (IllegalArgumentException failure) {
+            log.warn("[Dispatcher] reason=mcp_input_invalid class={}",
+                    failure.getClass().getSimpleName());
+            return SyscallResponse.fail("MCP_SYSCALL_INPUT_INVALID");
+        } catch (RuntimeException failure) {
+            log.warn("[Dispatcher] reason=mcp_governed_call_failed class={}",
+                    failure.getClass().getSimpleName());
+            return SyscallResponse.fail("MCP_SYSCALL_GOVERNED_CALL_FAILED");
         }
     }
 

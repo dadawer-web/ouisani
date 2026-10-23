@@ -14,7 +14,7 @@ import java.util.concurrent.CompletableFuture;
  *   WorkflowEngine.executeNode()
  *     → 创建 TaskPayload(node, new CompletableFuture<>())
  *     → 封装为 MailMessage(TASK_ASSIGN)
- *     → TeamRegistry.dispatch() → Agent.mailbox.deliver()
+ *     → canonical message projection → Agent.mailbox.deliverCanonical()
  *     → Agent.handleTask() 执行完毕后 completionReceipt.complete(null)
  *     → WorkflowEngine 通过 future.join() 等待回执
  * </pre>

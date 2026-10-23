@@ -7,6 +7,8 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
@@ -43,15 +45,17 @@ import java.util.stream.Stream;
  * // 启用文件邮箱后端（集群模式）
  * FileMailboxBackend backend = FileMailboxBackend.enable();
  *
- * // 投递跨进程消息
- * backend.deliverToFs("agent_002", message);
- *
- * // 启动后台监听线程（虚拟线程）
- * backend.startWatching("agent_001", myMailbox);
+ * // canonical transport is mounted explicitly by the control-plane composition
+ * projection.publish(envelope, canonicalSendResult);
+ * projection.drain("agent-instance-002", consumer);
  * }</pre>
  * <p>
- * 不修改现有 {@link AgentMailbox} 的任何逻辑，
- * 仅作为可选的跨进程通信后端，与内存队列并行工作。
+ * 不修改现有 {@link AgentMailbox} 的任何逻辑。旧 {@link MailMessage}
+ * 写入和 WatchService API 仅保留源兼容签名并 fail-closed；
+ * 跨进程控制面只能通过显式的 canonical envelope projection 使用本类的
+ * {@link #writeCanonicalEnvelope(String, String, String)}、
+ * {@link #readCanonicalEnvelopes(String)} 和
+ * {@link #ackCanonicalEnvelope(String, String)}。
  *
  * @see AgentMailbox
  * @see MailMessage
@@ -63,11 +67,17 @@ public final class FileMailboxBackend {
     /** 单例 */
     private static volatile FileMailboxBackend instance;
 
-    /** VFS 邮箱根目录 */
+    /** 默认 VFS 邮箱根目录（只在显式 enable() 时使用） */
     private static final String MAILBOX_ROOT = "/vfs/mailbox";
 
     /** 消息文件后缀 */
     private static final String MSG_SUFFIX = ".msg";
+
+    /** Canonical envelope transport suffix; legacy MailMessage never uses it. */
+    private static final String CANONICAL_MSG_SUFFIX = ".canonical.msg";
+
+    /** Canonical receiver namespace, separated from the legacy inbox. */
+    private static final String CANONICAL_ROOT = "canonical";
 
     /** 临时文件后缀 — 先写 .tmp 再原子 rename */
     private static final String TMP_SUFFIX = ".tmp";
@@ -81,7 +91,24 @@ public final class FileMailboxBackend {
     /** 集群节点 ID — 用于区分不同 JVM 实例 */
     private String nodeId = "local";
 
-    private FileMailboxBackend() {}
+    private final Path mailboxRoot;
+
+    private FileMailboxBackend() {
+        this(Paths.get(MAILBOX_ROOT));
+    }
+
+    private FileMailboxBackend(Path mailboxRoot) {
+        this.mailboxRoot = Objects.requireNonNull(mailboxRoot, "mailbox root must not be null")
+                .toAbsolutePath().normalize();
+    }
+
+    /**
+     * Creates an explicit, non-singleton backend.  Production composition
+     * must inject a configured data root; tests use a temporary directory.
+     */
+    public static FileMailboxBackend forRoot(Path mailboxRoot) {
+        return new FileMailboxBackend(mailboxRoot);
+    }
 
     public static FileMailboxBackend getInstance() {
         if (instance == null) {
@@ -103,10 +130,12 @@ public final class FileMailboxBackend {
         this.nodeId = nodeId != null ? nodeId : "local";
         this.enabled = true;
         try {
-            Files.createDirectories(Paths.get(MAILBOX_ROOT));
-            log.info("[FileMailbox] 已启用, nodeId={}, root={}", this.nodeId, MAILBOX_ROOT);
+            Files.createDirectories(mailboxRoot);
+            log.info("[FileMailbox] 已启用, nodeId={}, root={}", this.nodeId, mailboxRoot);
         } catch (IOException e) {
-            log.error("[FileMailbox] 创建邮箱根目录失败: {}", e.getMessage());
+            this.enabled = false;
+            log.error("[FileMailbox] 创建邮箱根目录失败: root={}, reason={}",
+                    mailboxRoot, e.getClass().getSimpleName());
         }
     }
 
@@ -131,7 +160,7 @@ public final class FileMailboxBackend {
     // ════════════════════════════════════════════════════════════════
 
     /**
-     * 投递消息到文件系统 — 原子写入保证跨进程安全。
+     * 投递旧 MailMessage 到文件系统。
      * <p>
      * 步骤：
      * <ol>
@@ -144,47 +173,105 @@ public final class FileMailboxBackend {
      * @param receiverId 收件人 Agent ID
      * @param message    邮件消息
      */
+    @Deprecated
     public void deliverToFs(String receiverId, MailMessage message) {
-        if (!enabled) {
-            log.debug("[FileMailbox] 未启用，跳过文件投递");
-            return;
+        throw new IllegalStateException("FILE_MAILBOX_CANONICAL_REQUIRED");
+    }
+
+    /**
+     * Writes an already-admitted canonical envelope to the cross-process
+     * transport.  The caller must first persist and authorize the envelope in
+     * AgentMessageService; this low-level backend deliberately has no
+     * authorization or domain interpretation of its own.
+     *
+     * <p>The receiver directory and filename are hashes, so an externally
+     * supplied identifier can never become a path component.  The filename is
+     * deterministic, making concurrent writers idempotent.</p>
+     */
+    public CanonicalWriteResult writeCanonicalEnvelope(String receiverId, String messageId, String canonicalJson) {
+        if (!enabled) return CanonicalWriteResult.rejected("FILE_MAILBOX_DISABLED");
+        if (!isSafeTransportId(receiverId) || !isSafeTransportId(messageId)) {
+            return CanonicalWriteResult.rejected("FILE_MAILBOX_ID_INVALID");
+        }
+        if (canonicalJson == null || canonicalJson.isBlank()) {
+            return CanonicalWriteResult.rejected("FILE_MAILBOX_ENVELOPE_REQUIRED");
         }
 
-        Path inboxDir = Paths.get(MAILBOX_ROOT, receiverId, "inbox");
-        String fileName = System.currentTimeMillis() + "_" + message.getMessageId() + TMP_SUFFIX;
-        Path tmpFile = inboxDir.resolve(fileName);
-        Path msgFile = Paths.get(tmpFile.toString().replace(TMP_SUFFIX, MSG_SUFFIX));
-
+        Path inboxDir = canonicalInboxPath(receiverId);
+        Path msgFile = inboxDir.resolve(hash(messageId) + CANONICAL_MSG_SUFFIX);
+        Path tmpFile = inboxDir.resolve(msgFile.getFileName() + "." + UUID.randomUUID() + TMP_SUFFIX);
         try {
-            // 确保目录存在
             Files.createDirectories(inboxDir);
-
-            // 1. 写入临时文件
-            String json = serializeMessage(message);
-            Files.write(tmpFile, json.getBytes(StandardCharsets.UTF_8));
-
-            // 2. 原子重命名 — .tmp → .msg
-            Files.move(tmpFile, msgFile, StandardCopyOption.ATOMIC_MOVE);
-
-            log.debug("[FileMailbox] 消息已投递到文件系统: {} → {}", 
-                    message.getMessageId(), msgFile);
-
-            // 3. 广播遥测事件
+            Files.writeString(tmpFile, canonicalJson, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
             try {
-                String payload = String.format(
-                        "{\"eventType\":\"FS_MAIL_DELIVERED\",\"sender\":\"%s\",\"receiver\":\"%s\","
-                                + "\"messageId\":\"%s\",\"nodeId\":\"%s\"}",
-                        message.getSenderId(), receiverId,
-                        message.getMessageId(), nodeId
-                );
-                EventBus.instance().broadcast("sys.telemetry.events", payload);
-            } catch (Exception ignore) {}
+                Files.move(tmpFile, msgFile, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(tmpFile, msgFile);
+            } catch (FileAlreadyExistsException duplicate) {
+                return compareCanonicalFile(msgFile, canonicalJson);
+            }
+            log.debug("[FileMailbox] canonical envelope published: messageId={}, receiverHash={}",
+                    messageId, hash(receiverId));
+            return CanonicalWriteResult.written();
+        } catch (FileAlreadyExistsException duplicate) {
+            return compareCanonicalFile(msgFile, canonicalJson);
+        } catch (IOException failure) {
+            try { Files.deleteIfExists(tmpFile); } catch (IOException ignored) { }
+            log.warn("[FileMailbox] canonical publish failed: receiverHash={}, reason={}",
+                    hash(receiverId), failure.getClass().getSimpleName());
+            return CanonicalWriteResult.rejected("FILE_MAILBOX_WRITE_FAILED");
+        }
+    }
 
-        } catch (IOException e) {
-            log.error("[FileMailbox] 投递消息失败: {} → {} ({})",
-                    message.getSenderId(), receiverId, e.getMessage());
-            // 清理残留的临时文件
-            try { Files.deleteIfExists(tmpFile); } catch (IOException ignore) {}
+    /** Reads canonical envelopes without deleting them; a consumer must ack. */
+    public List<CanonicalFile> readCanonicalEnvelopes(String receiverId) {
+        if (!enabled || !isSafeTransportId(receiverId)) return List.of();
+        Path inboxDir = canonicalInboxPath(receiverId);
+        if (!Files.exists(inboxDir)) return List.of();
+        List<CanonicalFile> result = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(inboxDir)) {
+            stream.filter(path -> path.getFileName().toString().endsWith(CANONICAL_MSG_SUFFIX))
+                    .sorted(Comparator.comparing(path -> path.getFileName().toString()))
+                    .forEach(path -> {
+                        try {
+                            result.add(new CanonicalFile(path,
+                                    Files.readString(path, StandardCharsets.UTF_8)));
+                        } catch (IOException failure) {
+                            log.warn("[FileMailbox] canonical read failed: receiverHash={}, reason={}",
+                                    hash(receiverId), failure.getClass().getSimpleName());
+                        }
+                    });
+        } catch (IOException failure) {
+            log.warn("[FileMailbox] canonical inbox listing failed: receiverHash={}, reason={}",
+                    hash(receiverId), failure.getClass().getSimpleName());
+        }
+        return List.copyOf(result);
+    }
+
+    /** Acknowledges one deterministic canonical file after durable claim. */
+    public boolean ackCanonicalEnvelope(String receiverId, String messageId) {
+        if (!enabled || !isSafeTransportId(receiverId) || !isSafeTransportId(messageId)) {
+            return false;
+        }
+        try {
+            return Files.deleteIfExists(canonicalInboxPath(receiverId)
+                    .resolve(hash(messageId) + CANONICAL_MSG_SUFFIX));
+        } catch (IOException failure) {
+            log.warn("[FileMailbox] canonical ack failed: receiverHash={}, reason={}",
+                    hash(receiverId), failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private CanonicalWriteResult compareCanonicalFile(Path msgFile, String canonicalJson) {
+        try {
+            String existing = Files.readString(msgFile, StandardCharsets.UTF_8);
+            return existing.equals(canonicalJson)
+                    ? CanonicalWriteResult.duplicate()
+                    : CanonicalWriteResult.rejected("FILE_MAILBOX_MESSAGE_CONFLICT");
+        } catch (IOException failure) {
+            return CanonicalWriteResult.rejected("FILE_MAILBOX_DUPLICATE_READ_FAILED");
         }
     }
 
@@ -196,44 +283,9 @@ public final class FileMailboxBackend {
      * @param receiverId 收件人 Agent ID
      * @return 读取到的消息列表（按时间戳排序），如果没有返回空列表
      */
+    @Deprecated
     public List<MailMessage> readFromFs(String receiverId) {
-        if (!enabled) return Collections.emptyList();
-
-        Path inboxDir = Paths.get(MAILBOX_ROOT, receiverId, "inbox");
-        if (!Files.exists(inboxDir)) return Collections.emptyList();
-
-        List<MailMessage> messages = new ArrayList<>();
-        List<Path> msgFiles = new ArrayList<>();
-
-        try (Stream<Path> stream = Files.list(inboxDir)) {
-            stream.filter(p -> p.toString().endsWith(MSG_SUFFIX))
-                    .forEach(msgFiles::add);
-        } catch (IOException e) {
-            log.error("[FileMailbox] 读取 inbox 失败: {}", e.getMessage());
-            return messages;
-        }
-
-        // 按文件名排序（文件名以时间戳开头）
-        msgFiles.sort(Comparator.comparing(p -> p.getFileName().toString()));
-
-        for (Path msgFile : msgFiles) {
-            try {
-                String json = Files.readString(msgFile, StandardCharsets.UTF_8);
-                MailMessage msg = deserializeMessage(json);
-                if (msg != null) {
-                    messages.add(msg);
-                }
-                // 读取后删除文件
-                Files.deleteIfExists(msgFile);
-            } catch (IOException e) {
-                log.warn("[FileMailbox] 读取消息文件失败: {} ({})", msgFile, e.getMessage());
-            }
-        }
-
-        if (!messages.isEmpty()) {
-            log.debug("[FileMailbox] 从文件系统读取了 {} 条消息 for {}", messages.size(), receiverId);
-        }
-        return messages;
+        throw new IllegalStateException("FILE_MAILBOX_CANONICAL_REQUIRED");
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -248,77 +300,9 @@ public final class FileMailboxBackend {
      * @param agentId  Agent ID
      * @param mailbox  对应的内存邮箱
      */
+    @Deprecated
     public void startWatching(String agentId, AgentMailbox mailbox) {
-        if (!enabled) {
-            log.warn("[FileMailbox] 未启用，无法启动监听");
-            return;
-        }
-
-        if (watchers.containsKey(agentId)) {
-            log.debug("[FileMailbox] {} 的监听线程已在运行", agentId);
-            return;
-        }
-
-        Path inboxDir = Paths.get(MAILBOX_ROOT, agentId, "inbox");
-        try {
-            Files.createDirectories(inboxDir);
-        } catch (IOException e) {
-            log.error("[FileMailbox] 创建 inbox 目录失败: {}", e.getMessage());
-            return;
-        }
-
-        Thread watcherThread = Thread.startVirtualThread(() -> {
-            log.info("[FileMailbox] 启动文件监听: agentId={}, inbox={}", agentId, inboxDir);
-
-            try (WatchService watchService = FileSystems.getDefault().newWatchService()) {
-                inboxDir.register(watchService,
-                        StandardWatchEventKinds.ENTRY_CREATE,
-                        StandardWatchEventKinds.ENTRY_MODIFY);
-
-                while (!Thread.currentThread().isInterrupted()) {
-                    WatchKey key = watchService.take();
-
-                    for (WatchEvent<?> event : key.pollEvents()) {
-                        if (event.kind() == StandardWatchEventKinds.OVERFLOW) continue;
-
-                        Path filename = (Path) event.context();
-                        if (filename == null || !filename.toString().endsWith(MSG_SUFFIX)) {
-                            continue;
-                        }
-
-                        Path fullPath = inboxDir.resolve(filename);
-
-                        // 短暂延迟，确保文件写入完成
-                        Thread.sleep(50);
-
-                        try {
-                            String json = Files.readString(fullPath, StandardCharsets.UTF_8);
-                            MailMessage msg = deserializeMessage(json);
-                            if (msg != null) {
-                                mailbox.deliver(msg);
-                                log.debug("[FileMailbox] 文件消息已投递到内存邮箱: {} → {}",
-                                        msg.getMessageId(), agentId);
-                            }
-                            Files.deleteIfExists(fullPath);
-                        } catch (IOException e) {
-                            log.warn("[FileMailbox] 处理文件消息失败: {} ({})",
-                                    fullPath, e.getMessage());
-                        }
-                    }
-
-                    if (!key.reset()) {
-                        break;
-                    }
-                }
-            } catch (InterruptedException e) {
-                log.info("[FileMailbox] {} 的监听线程被中断", agentId);
-                Thread.currentThread().interrupt();
-            } catch (IOException e) {
-                log.error("[FileMailbox] WatchService 异常: {}", e.getMessage());
-            }
-        });
-
-        watchers.put(agentId, watcherThread);
+        throw new IllegalStateException("FILE_MAILBOX_CANONICAL_WATCH_REQUIRED");
     }
 
     /**
@@ -422,7 +406,7 @@ public final class FileMailboxBackend {
 
     /** 获取邮箱根目录 */
     public String getMailboxRoot() {
-        return MAILBOX_ROOT;
+        return mailboxRoot.toString();
     }
 
     /** 获取当前节点 ID */
@@ -434,27 +418,78 @@ public final class FileMailboxBackend {
      * 获取指定 Agent 的 inbox 路径。
      */
     public Path getInboxPath(String agentId) {
-        return Paths.get(MAILBOX_ROOT, agentId, "inbox");
+        return legacyInboxPath(agentId);
     }
 
-    /**
-     * 清理指定 Agent 的 inbox — 删除所有消息文件。
-     */
-    public int clearInbox(String agentId) {
-        Path inboxDir = getInboxPath(agentId);
-        if (!Files.exists(inboxDir)) return 0;
+    private Path legacyInboxPath(String receiverId) {
+        validatePathId(receiverId);
+        return mailboxRoot.resolve(receiverId).resolve("inbox").normalize();
+    }
 
-        int cleared = 0;
-        try (Stream<Path> stream = Files.list(inboxDir)) {
-            var it = stream.iterator();
-            while (it.hasNext()) {
-                Files.deleteIfExists(it.next());
-                cleared++;
-            }
-        } catch (IOException e) {
-            log.error("[FileMailbox] 清理 inbox 失败: {}", e.getMessage());
+    private Path canonicalInboxPath(String receiverId) {
+        return mailboxRoot.resolve(CANONICAL_ROOT).resolve(hash(receiverId)).resolve("inbox");
+    }
+
+    private static void validatePathId(String value) {
+        if (!isSafeTransportId(value)) throw new IllegalArgumentException("FILE_MAILBOX_ID_INVALID");
+    }
+
+    private static boolean isSafeTransportId(String value) {
+        return value != null && value.length() <= 128
+                && value.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
+    }
+
+    private static String hash(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest, 0, 16);
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException("SHA-256 is unavailable", failure);
         }
-        return cleared;
+    }
+
+    public record CanonicalFile(Path path, String payload) {
+        public CanonicalFile {
+            path = Objects.requireNonNull(path, "canonical file path must not be null");
+            payload = Objects.requireNonNull(payload, "canonical file payload must not be null");
+        }
+    }
+
+    public record CanonicalWriteResult(Status status, String reasonCode) {
+        public CanonicalWriteResult {
+            status = Objects.requireNonNull(status);
+            reasonCode = Objects.requireNonNull(reasonCode);
+        }
+
+        static CanonicalWriteResult written() {
+            return new CanonicalWriteResult(Status.WRITTEN, "FILE_MAILBOX_PUBLISHED");
+        }
+
+        static CanonicalWriteResult duplicate() {
+            return new CanonicalWriteResult(Status.DUPLICATE, "FILE_MAILBOX_IDEMPOTENT");
+        }
+
+        static CanonicalWriteResult rejected(String reasonCode) {
+            return new CanonicalWriteResult(Status.REJECTED, reasonCode);
+        }
+    }
+
+    public enum Status { WRITTEN, DUPLICATE, REJECTED }
+
+    /**
+     * Legacy bulk cleanup is deliberately disabled.
+     *
+     * <p>A bulk delete has no message id, canonical scope, durable consume
+     * claim, or evidence reference.  Canonical consumers must claim and ack
+     * one envelope at a time through {@link #ackCanonicalEnvelope(String,
+     * String)}.  Keeping this source-compatible method as a hard refusal
+     * prevents old shutdown/cleanup callers from deleting messages outside
+     * the canonical event ledger.</p>
+     */
+    @Deprecated
+    public int clearInbox(String agentId) {
+        throw new IllegalStateException("FILE_MAILBOX_CANONICAL_CLEAR_REQUIRED");
     }
 
     /**

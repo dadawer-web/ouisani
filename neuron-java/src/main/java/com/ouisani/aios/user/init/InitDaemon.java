@@ -3,11 +3,17 @@ package com.ouisani.aios.user.init;
 import com.ouisani.aios.core.ProcessPriority;
 import com.ouisani.aios.core.TaskScheduler;
 import com.ouisani.aios.core.VfsManager;
+import com.ouisani.aios.core.config.AiosPaths;
+import com.ouisani.aios.core.config.NeuronConfig;
+import com.ouisani.aios.core.config.ProviderCredentialResolver;
+import com.ouisani.aios.core.config.ProviderRuntimeConfig;
+import com.ouisani.aios.core.config.StartupValidator;
 import com.ouisani.aios.core.llm.LlmProvider;
 import com.ouisani.aios.core.llm.LlmRouter;
 import com.ouisani.aios.core.llm.auth.AuthProfile;
 import com.ouisani.aios.core.llm.auth.AuthProfileManager;
 import com.ouisani.aios.core.memory.CognitiveDreamDaemon;
+import com.ouisani.aios.core.network.AuthManager;
 import com.ouisani.aios.core.plugin.PluginManager;
 import com.ouisani.aios.core.rtos.WatchdogDaemon;
 import com.ouisani.aios.core.sandbox.GraalWasmSandbox;
@@ -127,6 +133,12 @@ public class InitDaemon extends AbstractAgent {
 
     @Override
     protected void onStart() {
+        NeuronConfig runtimeConfig = NeuronConfig.load(new String[0]);
+        StartupValidator.validateResolved(runtimeConfig);
+        AiosPaths.configure(runtimeConfig);
+        AuthManager.configure(runtimeConfig);
+        System.out.print(StartupValidator.diagnostics(runtimeConfig));
+
         long bootStart = System.currentTimeMillis();
 
         System.out.println();
@@ -177,20 +189,22 @@ public class InitDaemon extends AbstractAgent {
         boolean authOk = false;
         try {
             AuthProfileManager authMgr = AuthProfileManager.getInstance();
-            String envApiKey = System.getenv().getOrDefault("OPENAI_API_KEY", "");
-            String envBaseUrl = System.getenv().getOrDefault("OPENAI_BASE_URL", "https://api.openai.com");
+            ProviderRuntimeConfig provider = runtimeConfig.provider();
+            String envApiKey = ProviderCredentialResolver.resolve(provider).orElse("");
+            String envBaseUrl = provider.endpoint() == null
+                    ? "https://api.openai.com" : provider.endpoint();
 
-            if (!envApiKey.isBlank()) {
+            if (provider.configured() && !envApiKey.isBlank()) {
                 // 主 Key（高权重）
-                authMgr.addProfile(new AuthProfile("primary-key", "openai",
+                authMgr.addProfile(new AuthProfile("primary-key", provider.providerId(),
                         envApiKey, envBaseUrl, 100));
                 // 备用 Key（同一把 Key，低权重，用于主 Key 冷却时兜底）
-                authMgr.addProfile(new AuthProfile("backup-key", "openai",
+                authMgr.addProfile(new AuthProfile("backup-key", provider.providerId(),
                         envApiKey, envBaseUrl, 50));
                 authOk = true;
                 System.out.println("  │  [HW] AuthProfileManager：已加载 2 个配置 ✓                │");
             } else {
-                System.out.println("  │  [HW] AuthProfileManager：环境变量中无 API Key ⚠           │");
+                System.out.println("  │  [HW] AuthProfileManager：Provider SecretRef 未解析 ⚠     │");
             }
         } catch (Exception e) {
             System.out.println("  │  [HW] AuthProfileManager：初始化失败 ✗                     │");

@@ -41,6 +41,16 @@ import java.util.List;
 public interface BackendBase {
 
     /**
+     * Whether this backend was bound to an approved action by the governed
+     * execution facade.  Legacy/raw backends deliberately return false.
+     * File-mutating tools use this marker as a fail-closed boundary; it is
+     * not a replacement for the action digest or policy checks.
+     */
+    default boolean isGoverned() {
+        return false;
+    }
+
+    /**
      * 写文件 — 覆盖写入，父目录不存在时自动创建。
      *
      * @param path    后端可识别的路径（VFS 路径或后端原生路径）

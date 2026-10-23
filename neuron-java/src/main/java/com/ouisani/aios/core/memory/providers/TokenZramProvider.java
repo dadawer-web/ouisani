@@ -27,6 +27,7 @@ public class TokenZramProvider implements MemoryProvider {
     private static final Logger log = LoggerFactory.getLogger(TokenZramProvider.class);
 
     private static final int COMPRESSION_THRESHOLD_CHARS = 2000;
+    private static final int MAX_PAGES_PER_AGENT = configuredMaxPages();
 
     /** 内存页存储：agentId → 记忆条目列表 */
     private final ConcurrentHashMap<String, List<String>> pageStore = new ConcurrentHashMap<>();
@@ -41,7 +42,7 @@ public class TokenZramProvider implements MemoryProvider {
         }
 
         List<String> pages = pageStore.computeIfAbsent(agentId, k ->
-                new java.util.ArrayList<>());
+                java.util.Collections.synchronizedList(new java.util.ArrayList<>()));
 
         // If the content exceeds the compression threshold, apply ZRAM compression
         String storedContent;
@@ -51,16 +52,19 @@ public class TokenZramProvider implements MemoryProvider {
             storedContent = memoryContent;
         }
 
-        pages.add(storedContent);
-        long tokenEstimate = Math.max(1, storedContent.length() / 4);
-
-        log.info("[TokenZramProvider] 已存储 Agent 内存: agent='{}', contentLen={}, tokens~={}, totalPages={}",
-                agentId, memoryContent.length(), tokenEstimate, pages.size());
-
-        // Check if we need to swap out old pages to disk
-        if (pages.size() > 10) {
-            swapOutColdPages(agentId, pages);
+        int totalPages;
+        synchronized (pages) {
+            pages.add(storedContent);
+            if (pages.size() > 10) swapOutColdPages(agentId, pages);
+            while (pages.size() > MAX_PAGES_PER_AGENT) {
+                discardPage(pages.remove(0));
+            }
+            totalPages = pages.size();
         }
+
+        long tokenEstimate = Math.max(1, storedContent.length() / 4);
+        log.debug("[TokenZramProvider] 已存储 Agent 内存: agent='{}', contentLen={}, tokens~={}, totalPages={}",
+                agentId, memoryContent.length(), tokenEstimate, totalPages);
 
         return true;
     }
@@ -84,7 +88,11 @@ public class TokenZramProvider implements MemoryProvider {
         String lowerQuery = query.toLowerCase();
         String[] queryTerms = lowerQuery.split("\\s+");
 
-        for (String page : pages) {
+        List<String> snapshot;
+        synchronized (pages) {
+            snapshot = List.copyOf(pages);
+        }
+        for (String page : snapshot) {
             String lowerPage = page.toLowerCase();
             boolean matches = false;
             for (String term : queryTerms) {
@@ -131,6 +139,11 @@ public class TokenZramProvider implements MemoryProvider {
     public void clear(String agentId) {
         List<String> removed = pageStore.remove(agentId);
         int count = removed != null ? removed.size() : 0;
+        if (removed != null) {
+            synchronized (removed) {
+                removed.forEach(this::discardPage);
+            }
+        }
         log.info("[TokenZramProvider] 已清除 Agent 内存: agent='{}', pagesEvicted={}", agentId, count);
     }
 
@@ -142,7 +155,7 @@ public class TokenZramProvider implements MemoryProvider {
     // ── Internal: ZRAM Compression ──
 
     private String compressWithZram(String agentId, String content) {
-        log.info("[TokenZramProvider] 正在应用 ZRAM 压缩 agent='{}': originalLen={}",
+        log.debug("[TokenZramProvider] 正在应用 ZRAM 压缩 agent='{}': originalLen={}",
                 agentId, content.length());
 
         // Use TokenZram's truncation compression as a lightweight in-process method.
@@ -154,7 +167,7 @@ public class TokenZramProvider implements MemoryProvider {
 
         long originalTokens = Math.max(1, content.length() / 4);
         long compressedTokens = Math.max(1, compressed.length() / 4);
-        log.info("[TokenZramProvider] ZRAM 压缩: agent='{}', originalTokens~={}, compressedTokens~={}, ratio={}%",
+        log.debug("[TokenZramProvider] ZRAM 压缩: agent='{}', originalTokens~={}, compressedTokens~={}, ratio={}%",
                 agentId, originalTokens, compressedTokens,
                 (compressedTokens * 100 / originalTokens));
 
@@ -190,7 +203,26 @@ public class TokenZramProvider implements MemoryProvider {
         }
         pages.add(coldIndices.get(0), pointer);
 
-        log.info("[TokenZramProvider] 已将 {} 个冷页面换出至磁盘 agent='{}': pointer='{}'",
+        log.debug("[TokenZramProvider] 已将 {} 个冷页面换出至磁盘 agent='{}': pointer='{}'",
                 coldPages.size(), agentId, pointer);
+    }
+
+    private void discardPage(String page) {
+        if (!SwapManager.isSwapPointer(page)) return;
+        String pageId = SwapManager.extractPageId(page);
+        if (pageId != null) SwapManager.instance().discard(pageId);
+    }
+
+    private static int configuredMaxPages() {
+        String value = System.getProperty("aios.memory.maxPagesPerAgent");
+        if (value == null || value.isBlank()) value = System.getenv("AIOS_MEMORY_MAX_PAGES_PER_AGENT");
+        try { return Math.max(16, Integer.parseInt(value)); }
+        catch (Exception ignored) { return 128; }
+    }
+
+    int pageCountForTest(String agentId) {
+        List<String> pages = pageStore.get(agentId);
+        if (pages == null) return 0;
+        synchronized (pages) { return pages.size(); }
     }
 }

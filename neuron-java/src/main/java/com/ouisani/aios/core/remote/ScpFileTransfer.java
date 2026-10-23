@@ -1,5 +1,6 @@
 package com.ouisani.aios.core.remote;
 
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -59,9 +60,11 @@ public final class ScpFileTransfer implements FileTransfer {
         if (localPath == null || localPath.isBlank()) return RemoteResult.configError("localPath is empty");
         if (remotePath == null || remotePath.isBlank()) return RemoteResult.configError("remotePath is empty");
 
-        String remoteTarget = formatRemoteTarget(config, remotePath);
-        List<String> argv = buildScpArgv(config, localPath, remoteTarget);
-        return runTransfer(argv, config, "upload " + localPath + " -> " + remoteTarget);
+        // Keep the FileTransfer surface source-compatible, but never allow a
+        // legacy caller to construct a remote target or reach a runner.  The
+        // fixed Tool below is the only production composition that can cross
+        // the native Process boundary.
+        return RemoteResult.configError("scp_requires_governed_executor");
     }
 
     @Override
@@ -70,9 +73,37 @@ public final class ScpFileTransfer implements FileTransfer {
         if (remotePath == null || remotePath.isBlank()) return RemoteResult.configError("remotePath is empty");
         if (localPath == null || localPath.isBlank()) return RemoteResult.configError("localPath is empty");
 
+        return RemoteResult.configError("scp_requires_governed_executor");
+    }
+
+    /** Upload through the fixed governed Tool/Action boundary. */
+    public RemoteResult uploadGoverned(RemoteExecutorConfig config, String localPath,
+                                       String remotePath, GovernedExecutionToken token) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (localPath == null || localPath.isBlank()) return RemoteResult.configError("localPath is empty");
+        if (remotePath == null || remotePath.isBlank()) return RemoteResult.configError("remotePath is empty");
+        if (token == null || !(runner instanceof GovernedCommandRunner governedRunner)) {
+            return RemoteResult.configError("scp_requires_governed_executor");
+        }
+
+        String remoteTarget = formatRemoteTarget(config, remotePath);
+        List<String> argv = buildScpArgv(config, localPath, remoteTarget);
+        return runTransferGoverned(argv, config, "upload", governedRunner, token);
+    }
+
+    /** Download through the fixed governed Tool/Action boundary. */
+    public RemoteResult downloadGoverned(RemoteExecutorConfig config, String remotePath,
+                                         String localPath, GovernedExecutionToken token) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (remotePath == null || remotePath.isBlank()) return RemoteResult.configError("remotePath is empty");
+        if (localPath == null || localPath.isBlank()) return RemoteResult.configError("localPath is empty");
+        if (token == null || !(runner instanceof GovernedCommandRunner governedRunner)) {
+            return RemoteResult.configError("scp_requires_governed_executor");
+        }
+
         String remoteSource = formatRemoteTarget(config, remotePath);
         List<String> argv = buildScpArgv(config, remoteSource, localPath);
-        return runTransfer(argv, config, "download " + remoteSource + " -> " + localPath);
+        return runTransferGoverned(argv, config, "download", governedRunner, token);
     }
 
     @Override
@@ -119,24 +150,35 @@ public final class ScpFileTransfer implements FileTransfer {
         return config.host() + ":" + remotePath;
     }
 
-    /** 执行 scp 命令并映射结果（与 SshExecutor 的结果映射一致）。 */
-    private RemoteResult runTransfer(List<String> argv, RemoteExecutorConfig config, String desc) {
+    /** Execute scp after the governed Tool has supplied a one-shot token. */
+    private RemoteResult runTransferGoverned(List<String> argv, RemoteExecutorConfig config,
+                                             String operation,
+                                             GovernedCommandRunner governedRunner,
+                                             GovernedExecutionToken token) {
         long start = System.currentTimeMillis();
-        log.info("[ScpFileTransfer] {}", desc);
+        log.info("[ScpFileTransfer] operation={} host={} argvCount={}", operation,
+                safe(config.host()), argv.size());
 
-        CommandRunner.CommandResult r = runner.run(argv, null, null, config.timeoutSeconds());
+        CommandRunner.CommandResult r = governedRunner.runGoverned(
+                argv, null, null, config.timeoutSeconds(), token);
         long elapsed = System.currentTimeMillis() - start;
 
         if (r.timedOut()) {
-            log.warn("[ScpFileTransfer] 超时 ({}ms): {}", elapsed, desc);
+            log.warn("[ScpFileTransfer] reason=timeout operation={} elapsedMs={} host={}",
+                    operation, elapsed, safe(config.host()));
             return RemoteResult.timeout(elapsed);
         }
         if (r.exitCode() == 0) {
-            log.info("[ScpFileTransfer] 成功 ({}ms): {}", elapsed, desc);
+            log.info("[ScpFileTransfer] completed operation={} elapsedMs={} host={}",
+                    operation, elapsed, safe(config.host()));
             return RemoteResult.success(r.stdout(), elapsed);
         }
-        log.warn("[ScpFileTransfer] 失败 exit={} ({}ms): {}, stderr={}",
-                r.exitCode(), elapsed, desc, r.stderr());
+        log.warn("[ScpFileTransfer] reason=remote_exit operation={} exitCode={} elapsedMs={} host={}",
+                operation, r.exitCode(), elapsed, safe(config.host()));
         return RemoteResult.failure(r.exitCode(), r.stdout(), r.stderr(), elapsed);
+    }
+
+    private static String safe(String value) {
+        return value == null || value.isBlank() ? "<unset>" : value;
     }
 }

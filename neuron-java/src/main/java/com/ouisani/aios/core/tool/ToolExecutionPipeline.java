@@ -1,16 +1,18 @@
 package com.ouisani.aios.core.tool;
 
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
 import com.ouisani.aios.core.hook.HookManager;
 import com.ouisani.aios.core.hook.HookManager.HookEvent;
 import com.ouisani.aios.core.hook.HookManager.HookResult;
 import com.ouisani.aios.core.permission.PermissionChecker;
-import com.ouisani.aios.core.permission.PermissionDecision;
 import com.ouisani.aios.core.security.ToolCircuitBreaker;
 import com.ouisani.aios.core.telemetry.TelemetryService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Map;
+import java.util.HashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 
@@ -58,13 +60,21 @@ public class ToolExecutionPipeline {
     /** 通用后置 Hook 列表（匹配所有工具），按注册顺序执行 */
     private final ConcurrentHashMap<String, BiFunction<String, ToolOutput, HookDecision>> globalAfterHooks = new ConcurrentHashMap<>();
 
-    private final ToolRegistry toolRegistry;
+    /** Construction-time snapshot; execution never consults the global registry. */
+    private final Map<String, Tool<? extends ToolInput>> fixedTools;
+    private final GovernedToolExecutor governedToolExecutor;
     private final HookManager hookManager;
     private final PermissionChecker permissionChecker;
     private final TelemetryService telemetryService;
 
     private ToolExecutionPipeline() {
-        this.toolRegistry = ToolRegistry.instance();
+        Map<String, Tool<? extends ToolInput>> snapshot = new HashMap<>();
+        for (Tool<? extends ToolInput> tool : ToolRegistry.instance().all()) {
+            snapshot.put(tool.name(), tool);
+        }
+        this.fixedTools = Map.copyOf(snapshot);
+        this.governedToolExecutor = new GovernedToolExecutor(
+                com.ouisani.aios.core.action.ActionGate.instance());
         this.hookManager = HookManager.instance();
         this.permissionChecker = new PermissionChecker();
         this.telemetryService = TelemetryService.instance();
@@ -119,37 +129,36 @@ public class ToolExecutionPipeline {
                     + "Please try a different approach or wait for the cooldown period.");
         }
 
-        // ── 阶段 3：权限检查 ──
-        // 由于 ToolRegistry 返回 Tool<? extends ToolInput>，通配符捕获导致泛型不兼容，
-        // 此处使用原始类型 + suppressWarnings 处理，因为流水线层无法预知具体工具的输入类型
+        // ── 阶段 3：固定 ToolSet ──
+        // The old registry is sampled only when this compatibility facade is
+        // constructed. A missing local tool is a structured rejection.
         @SuppressWarnings("unchecked")
-        Tool<ToolInput> tool = (Tool<ToolInput>) (Tool<?>) toolRegistry.<ToolInput>get(toolName).orElse(null);
+        Tool<ToolInput> tool = (Tool<ToolInput>) (Tool<?>) fixedTools.get(toolName);
         if (tool == null) {
             log.warn("[ToolPipeline] 工具未注册: {}", toolName);
             return ToolOutput.fail("Tool not found: " + toolName);
         }
 
-        // 从 JSON 解析输入（简化处理：使用原始 JSON 包装）
+        // From this legacy signature there is no canonical Run/Lease identity.
+        // Read-only compatibility calls receive a short-lived envelope; any
+        // mutation must use execute(ActionEnvelope, ...) and is denied here.
+        if (!tool.readOnly()) {
+            log.warn("[ToolPipeline] reason=legacy_action_envelope_required tool={}", toolName);
+            return ToolOutput.fail("Action envelope required for side-effecting tool: " + toolName);
+        }
         ToolInput input = new JsonToolInput(inputJson);
-
-        @SuppressWarnings("unchecked")
-        PermissionDecision permDecision = permissionChecker.checkPermission(
-                (Tool) tool, (ToolInput) input, context);
-        if (permDecision.isDenied()) {
-            log.info("[ToolPipeline] 权限拒绝: {} — {}", toolName, permDecision.message());
-            permissionChecker.recordDenial();
-            return ToolOutput.fail("Permission denied: " + permDecision.message());
-        }
-        if (permDecision.needsPrompt()) {
-            // 需要用户确认的场景 — 在自动模式下视为拒绝
-            log.info("[ToolPipeline] 权限需要确认: {} — {}", toolName, permDecision.message());
-            return ToolOutput.fail("Permission requires user confirmation: " + permDecision.message());
-        }
 
         // ── 阶段 4：执行工具 ──
         ToolOutput output;
         try {
-            output = tool.call(input, context);
+            ActionEnvelope envelope = ActionEnvelope.forTool(
+                    context.tenantId(), "legacy-tool-pipeline",
+                    "legacy-run-" + java.util.UUID.randomUUID(),
+                    "legacy-tool-pipeline", context.agentId(), null, null,
+                    toolName, 0, toolName, "read", context.workingDir(), inputJson);
+            GovernedToolExecutor.ExecutionResult governed = governedToolExecutor.execute(
+                    envelope, tool, input, context, permissionChecker);
+            output = governed.output();
             log.debug("[ToolPipeline] 工具执行完成: {} — success={}", toolName, output.success());
 
             // 记录工具执行结果到熔断器
@@ -200,6 +209,33 @@ public class ToolExecutionPipeline {
         log.debug("[ToolPipeline] 工具执行流水线完成: {} — 耗时 {}ms", toolName, durationMs);
 
         return output;
+    }
+
+    /**
+     * Explicit compatibility entry for callers that can provide a canonical
+     * ActionEnvelope.  Tool resolution is still limited to this facade's
+     * construction-time fixed ToolSet, and the leaf remains inside
+     * GovernedToolExecutor.
+     */
+    public ToolOutput execute(ActionEnvelope envelope, String toolName,
+                              ToolInput input, ToolContext context) {
+        if (envelope == null || toolName == null || input == null) {
+            return ToolOutput.fail("Action envelope and tool input are required");
+        }
+        @SuppressWarnings("unchecked")
+        Tool<ToolInput> tool = (Tool<ToolInput>) (Tool<?>) fixedTools.get(toolName);
+        if (tool == null) return ToolOutput.fail("Tool not found: " + toolName);
+        if (!envelope.toolName().equals(toolName)) {
+            return ToolOutput.fail("Tool binding mismatch");
+        }
+        if (!tool.readOnly() && (envelope.delegationId() == null
+                || envelope.delegationId().isBlank())) {
+            log.warn("[ToolPipeline] reason=legacy_delegation_required tool={}", toolName);
+            return ToolOutput.fail("Delegation lease required for side-effecting tool: " + toolName);
+        }
+        GovernedToolExecutor.ExecutionResult result = governedToolExecutor.execute(
+                envelope, tool, input, context, permissionChecker);
+        return result.output();
     }
 
     /**

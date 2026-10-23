@@ -60,6 +60,14 @@ public final class HeartbeatScheduler {
     // 心跳运行记录：runId → HeartbeatRun
     private final ConcurrentHashMap<String, HeartbeatRun> activeRuns = new ConcurrentHashMap<>();
 
+    /**
+     * Canonical AgentMessage delivery boundary.  The legacy scheduler does
+     * not own Organization/Run/AgentInstance/Delegation facts, so an absent
+     * dispatcher must deny rather than manufacture a MailMessage context.
+     */
+    private volatile CanonicalHeartbeatDispatcher canonicalDispatcher =
+            CanonicalHeartbeatDispatcher.deny();
+
     // 统计
     private final AtomicLong totalWakeups = new AtomicLong(0);
     private final AtomicLong totalExecutions = new AtomicLong(0);
@@ -247,14 +255,20 @@ public final class HeartbeatScheduler {
             com.ouisani.aios.user.sdk.AbstractAgent agent = teamRegistry.findAgent(agentId);
 
             if (agent != null) {
-                // 通过邮箱投递心跳任务
-                com.ouisani.aios.core.team.MailMessage heartbeatMail = new com.ouisani.aios.core.team.MailMessage(
-                        "HeartbeatScheduler", agentId,
-                        com.ouisani.aios.core.team.MailMessage.MessageType.TASK_ASSIGN,
-                        request
-                );
-                teamRegistry.dispatch(heartbeatMail);
-                run.status = HeartbeatRun.Status.SUCCEEDED;
+                // The scheduler has no authenticated canonical context of
+                // its own.  Delivery must be supplied by the runtime
+                // composition; never fall back to a bare MailMessage.
+                CanonicalHeartbeatDispatcher.DeliveryResult delivery =
+                        dispatchCanonicalHeartbeat(agentId, request);
+                if (delivery != null && delivery.accepted()) {
+                    run.status = HeartbeatRun.Status.SUCCEEDED;
+                } else {
+                    run.status = HeartbeatRun.Status.FAILED;
+                    run.error = delivery == null
+                            ? "HEARTBEAT_CANONICAL_DISPATCH_RESULT_INVALID"
+                            : delivery.reasonCode();
+                    onHeartbeatFailure(run);
+                }
             } else {
                 // Agent 不在线，标记为失败
                 log.warn("[Heartbeat] Agent {} 在 TeamRegistry 中未找到，标记运行为失败", agentId);
@@ -294,6 +308,15 @@ public final class HeartbeatScheduler {
      * 对标 Paperclip 的 BOUNDED_TRANSIENT_HEARTBEAT_RETRY。
      */
     private void onHeartbeatFailure(HeartbeatRun run) {
+        if ("HEARTBEAT_CANONICAL_CONTEXT_REQUIRED".equals(run.error)
+                || "HEARTBEAT_CANONICAL_DISPATCH_RESULT_INVALID".equals(run.error)) {
+            // Missing canonical context is a configuration/authority failure,
+            // not a transient provider failure.  Retrying would only create
+            // noise and could hide an ungoverned sender.
+            AgentLifecycleManager.instance().markError(run.agentId, run.error);
+            totalFailures.incrementAndGet();
+            return;
+        }
         String agentId = run.agentId;
         int attempts = retryCount.computeIfAbsent(agentId, k -> new AtomicInteger(0)).incrementAndGet();
 
@@ -363,6 +386,38 @@ public final class HeartbeatScheduler {
     public long getTotalFailures() { return totalFailures.get(); }
     public long getTotalRetries() { return totalRetries.get(); }
 
+    /**
+     * Installs the canonical heartbeat delivery owned by an application
+     * composition.  Passing null restores the fail-closed boundary.
+     */
+    public void configureCanonicalDispatcher(CanonicalHeartbeatDispatcher dispatcher) {
+        canonicalDispatcher = dispatcher == null
+                ? CanonicalHeartbeatDispatcher.deny() : dispatcher;
+    }
+
+    /** Clears a dispatcher only if it is still owned by the caller. */
+    public void clearCanonicalDispatcher(CanonicalHeartbeatDispatcher expected) {
+        if (expected == null || canonicalDispatcher == expected) {
+            canonicalDispatcher = CanonicalHeartbeatDispatcher.deny();
+        }
+    }
+
+    /** Package-private boundary used by lifecycle contract tests. */
+    CanonicalHeartbeatDispatcher.DeliveryResult dispatchCanonicalHeartbeat(
+            String agentId, WakeupRequest request) {
+        CanonicalHeartbeatDispatcher dispatcher = canonicalDispatcher;
+        if (dispatcher == null) return CanonicalHeartbeatDispatcher.DeliveryResult.rejected(
+                "HEARTBEAT_CANONICAL_CONTEXT_REQUIRED");
+        try {
+            CanonicalHeartbeatDispatcher.DeliveryResult result = dispatcher.dispatch(agentId, request);
+            return result == null ? CanonicalHeartbeatDispatcher.DeliveryResult.rejected(
+                    "HEARTBEAT_CANONICAL_DISPATCH_RESULT_INVALID") : result;
+        } catch (RuntimeException failure) {
+            return CanonicalHeartbeatDispatcher.DeliveryResult.rejected(
+                    "HEARTBEAT_CANONICAL_DISPATCH_FAILED");
+        }
+    }
+
     public Map<String, Object> getStatsReport() {
         return Map.of(
                 "totalWakeups", totalWakeups.get(),
@@ -409,6 +464,47 @@ public final class HeartbeatScheduler {
         public int compareTo(WakeupRequest other) {
             // 优先级高的（数值小的）排前面
             return Integer.compare(this.reason.priority(), other.reason.priority());
+        }
+    }
+
+    /**
+     * Canonical handoff port for scheduled work.  Implementations must first
+     * persist/authorize an AgentMessageEnvelope and only then project to the
+     * compatibility mailbox.  The scheduler intentionally does not expose a
+     * raw MailMessage overload.
+     */
+    @FunctionalInterface
+    public interface CanonicalHeartbeatDispatcher {
+        DeliveryResult dispatch(String agentId, WakeupRequest request);
+
+        static CanonicalHeartbeatDispatcher deny() {
+            return (agentId, request) -> DeliveryResult.rejected(
+                    "HEARTBEAT_CANONICAL_CONTEXT_REQUIRED");
+        }
+
+        record DeliveryResult(boolean accepted, String reasonCode) {
+            public DeliveryResult {
+                reasonCode = normalizeReason(reasonCode);
+            }
+
+            public static DeliveryResult accepted(String reasonCode) {
+                return new DeliveryResult(true, reasonCode == null
+                        ? "HEARTBEAT_CANONICAL_DELIVERED" : reasonCode);
+            }
+
+            public static DeliveryResult rejected(String reasonCode) {
+                return new DeliveryResult(false, reasonCode == null
+                        ? "HEARTBEAT_CANONICAL_DISPATCH_REJECTED" : reasonCode);
+            }
+
+            private static String normalizeReason(String reasonCode) {
+                if (reasonCode == null || reasonCode.isBlank()) {
+                    return "HEARTBEAT_CANONICAL_DISPATCH_REJECTED";
+                }
+                String normalized = reasonCode.trim();
+                return normalized.matches("[A-Z0-9_:-]{1,128}")
+                        ? normalized : "HEARTBEAT_CANONICAL_DISPATCH_REJECTED";
+            }
         }
     }
 

@@ -1,8 +1,6 @@
 package com.ouisani.aios.core.tool;
 
-import com.ouisani.aios.core.network.EventBus;
-import com.ouisani.aios.core.team.MailMessage;
-import com.ouisani.aios.core.team.TeamRegistry;
+import com.ouisani.aios.core.controlplane.domain.common.StableId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,7 +34,7 @@ public class HandoffTool implements Tool<HandoffInput> {
     /** 工具名称 — 全局唯一，LLM 调用时的标识符 */
     public static final String TOOL_NAME = "transfer_to_agent";
 
-    /** EventBus 事件通道 — 用于广播 handoff 事件供前端渲染 */
+    /** Retained channel name for old consumers; canonical events are published by the message service. */
     public static final String HANDOFF_EVENT_CHANNEL = "sys.agent.handoff";
 
     @Override
@@ -63,69 +61,43 @@ public class HandoffTool implements Tool<HandoffInput> {
 
     @Override
     public ToolOutput call(HandoffInput input, ToolContext context) {
+        if (context == null || context.messageContext() == null) {
+            log.warn("[HandoffTool] canonical message context missing; legacy dispatch denied");
+            return ToolOutput.fail("MESSAGE_CONTEXT_MISSING");
+        }
+        if (context.messageContext().handoffScope() == null
+                || context.messageContext().delegationId() == null) {
+            log.warn("[HandoffTool] handoff scope/delegation missing; denied");
+            return ToolOutput.fail("HANDOFF_AUTHORITY_MISSING");
+        }
         String sourceAgentId = context.agentId();
         String targetKey = input.getTargetAgent();
-        String reason = input.getReason();
-        String contextSummary = input.getContextSummary();
-
-        log.info("[HandoffTool] Handoff 请求: {} -> {} (reason={})", sourceAgentId, targetKey, reason);
-
-        // ── 1. 查找目标 Agent ──
-        // 先从 HandoffManager 查找已注册的 handoff 目标（按 agentId 或 role）
-        HandoffManager.HandoffTarget target = HandoffManager.instance().findTarget(targetKey);
-        String targetAgentId;
-
-        if (target != null) {
-            // 从 HandoffManager 找到目标，使用其 agentId
-            targetAgentId = target.agentId();
-        } else {
-            // HandoffManager 中未注册，尝试直接作为 agentId 在 TeamRegistry 中查找
-            targetAgentId = targetKey;
-        }
-
-        // ── 2. 校验目标 Agent 是否存在 ──
-        TeamRegistry registry = TeamRegistry.getInstance();
-        if (!registry.isOnline(targetAgentId)) {
-            String errMsg = String.format("目标 Agent '%s' 不存在或未在线。可用目标: %s",
-                    targetKey, formatAvailableTargets());
-            log.warn("[HandoffTool] {}", errMsg);
-            return ToolOutput.fail(errMsg);
-        }
-
-        // ── 3. 创建 HandoffEvent 并通过 EventBus 广播 ──
-        String handoffEventPayload = buildHandoffEventPayload(
-                sourceAgentId, targetAgentId, reason, contextSummary);
         try {
-            EventBus.instance().broadcast(HANDOFF_EVENT_CHANNEL, handoffEventPayload);
-            log.info("[HandoffTool] Handoff 事件已广播: {} -> {}", sourceAgentId, targetAgentId);
-        } catch (Exception e) {
-            log.warn("[HandoffTool] Handoff 事件广播失败: {}", e.getMessage());
+            if (!context.messageContext().fromAgentInstanceId().value().equals(sourceAgentId)) {
+                log.warn("[HandoffTool] source AgentInstance does not match ToolContext agent");
+                return ToolOutput.fail("MESSAGE_SOURCE_ID_MISMATCH");
+            }
+            if (!context.messageContext().handoffScope().expiresAt().isAfter(java.time.Instant.now())) {
+                return ToolOutput.fail("MESSAGE_HANDOFF_EXPIRED");
+            }
+            StableId targetAgentId = new StableId(targetKey);
+            var envelope = context.messageContext().handoff(targetAgentId);
+            ToolMessageContext.SendResult result = context.messageContext().sender().send(envelope);
+            if (result == null) return ToolOutput.fail("MESSAGE_SEND_RESULT_MISSING");
+            return switch (result.outcome()) {
+                case SENT -> ToolOutput.ok("Handoff 已进入 canonical message boundary\nmessageId: "
+                        + envelope.messageId().value());
+                case DUPLICATE -> ToolOutput.ok("Handoff 已幂等确认\nreason: " + result.reasonCode()
+                        + "\nmessageId: " + envelope.messageId().value());
+                case REJECTED, DELIVERY_FAILED -> ToolOutput.fail(result.reasonCode());
+            };
+        } catch (IllegalArgumentException invalidContext) {
+            log.warn("[HandoffTool] canonical handoff context rejected: {}", invalidContext.getMessage());
+            return ToolOutput.fail("HANDOFF_CONTEXT_INVALID");
+        } catch (RuntimeException failure) {
+            log.warn("[HandoffTool] canonical handoff send failed: {}", failure.getClass().getSimpleName());
+            return ToolOutput.fail("HANDOFF_SEND_FAILED");
         }
-
-        // ── 4. 通过 TeamRegistry 向目标 Agent 发送 TASK_ASSIGN 消息 ──
-        // 消息负载包含 context_summary，目标 Agent 据此继续处理
-        String taskPayload = buildTaskPayload(sourceAgentId, targetAgentId, reason, contextSummary);
-        MailMessage taskMessage = new MailMessage(
-                sourceAgentId,
-                targetAgentId,
-                MailMessage.MessageType.TASK_ASSIGN,
-                taskPayload
-        );
-        registry.dispatch(taskMessage);
-        log.info("[HandoffTool] TASK_ASSIGN 已派发: {} -> {}", sourceAgentId, targetAgentId);
-
-        // ── 5. 记录 Handoff 历史 ──
-        HandoffManager.instance().recordHandoff(sourceAgentId, targetAgentId, reason, contextSummary);
-
-        // ── 6. 返回 Handoff 确认信息 ──
-        String confirmation = String.format(
-                "Handoff 已完成。\n源 Agent: %s\n目标 Agent: %s\n切换原因: %s\n上下文摘要: %s\n"
-                        + "目标 Agent 已收到 TASK_ASSIGN 消息，将异步处理任务。当前 Agent 继续执行。",
-                sourceAgentId, targetAgentId,
-                reason.isBlank() ? "(未提供)" : reason,
-                contextSummary.isBlank() ? "(无)" : contextSummary);
-
-        return ToolOutput.ok(confirmation);
     }
 
     @Override
@@ -144,65 +116,4 @@ public class HandoffTool implements Tool<HandoffInput> {
                 + "调用后当前 Agent 不会终止，目标 Agent 将异步处理任务。";
     }
 
-    // ════════════════════════════════════════════════════════════════
-    //  辅助方法
-    // ════════════════════════════════════════════════════════════════
-
-    /**
-     * 构建 Handoff 事件 JSON 负载（供 EventBus 广播）。
-     */
-    private String buildHandoffEventPayload(String source, String target, String reason, String contextSummary) {
-        return String.format(
-                "{\"type\":\"handoff\",\"source\":\"%s\",\"target\":\"%s\","
-                        + "\"reason\":\"%s\",\"context_summary\":\"%s\",\"timestamp\":%d}",
-                escapeJson(source),
-                escapeJson(target),
-                escapeJson(reason),
-                escapeJson(contextSummary),
-                System.currentTimeMillis());
-    }
-
-    /**
-     * 构建 TASK_ASSIGN 消息负载 JSON。
-     * <p>
-     * 目标 Agent 从此负载中读取上下文摘要和切换原因，继续处理任务。
-     */
-    private String buildTaskPayload(String source, String target, String reason, String contextSummary) {
-        return String.format(
-                "{\"type\":\"handoff_task\",\"source\":\"%s\",\"target\":\"%s\","
-                        + "\"reason\":\"%s\",\"context_summary\":\"%s\",\"timestamp\":%d}",
-                escapeJson(source),
-                escapeJson(target),
-                escapeJson(reason),
-                escapeJson(contextSummary),
-                System.currentTimeMillis());
-    }
-
-    /**
-     * 格式化可用目标列表（用于错误消息）。
-     */
-    private String formatAvailableTargets() {
-        var targets = HandoffManager.instance().getHandoffTargets();
-        if (targets.isEmpty()) {
-            return "(无已注册的 Handoff 目标)";
-        }
-        StringBuilder sb = new StringBuilder();
-        boolean first = true;
-        for (var t : targets) {
-            if (!first) sb.append(", ");
-            sb.append(t.agentId());
-            if (!t.role().isBlank()) sb.append("(").append(t.role()).append(")");
-            first = false;
-        }
-        return sb.toString();
-    }
-
-    private static String escapeJson(String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "")
-                .replace("\t", "\\t");
-    }
 }

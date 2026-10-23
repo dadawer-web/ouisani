@@ -1,6 +1,7 @@
 package com.ouisani.aios.operator.tools;
 
 import com.ouisani.aios.core.ast.AstGrepRunner;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import com.ouisani.aios.core.tool.Tool;
 import com.ouisani.aios.core.tool.ToolContext;
 import com.ouisani.aios.core.tool.ToolInput;
@@ -11,6 +12,7 @@ import org.slf4j.LoggerFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Objects;
 
 /**
  * AST 结构化改写工具 — 赋予大模型 AST 级别的微创手术能力。
@@ -52,6 +54,16 @@ import java.nio.file.Paths;
 public class AstRewriteTool implements Tool<AstRewriteTool.Input> {
 
     private static final Logger log = LoggerFactory.getLogger(AstRewriteTool.class);
+    private final GovernedReplacement replacement;
+
+    public AstRewriteTool() {
+        this(AstGrepRunner::replace);
+    }
+
+    /** Package-private seam for offline boundary tests; production uses the real runner. */
+    AstRewriteTool(GovernedReplacement replacement) {
+        this.replacement = Objects.requireNonNull(replacement, "replacement");
+    }
 
     @Override
     public String name() {
@@ -96,15 +108,17 @@ public class AstRewriteTool implements Tool<AstRewriteTool.Input> {
 
     @Override
     public ToolOutput call(Input input, ToolContext context) {
+        if (context == null || context.governedExecutionToken() == null) {
+            log.warn("[AstRewrite] reason=governance_context_required");
+            return ToolOutput.fail("ast_rewrite_requires_governed_executor");
+        }
+        if (input == null) {
+            return ToolOutput.fail("ast_rewrite_input_required");
+        }
         try {
             Path filePath = resolvePath(input.path(), context.workingDir());
             if (!Files.exists(filePath)) {
                 return ToolOutput.fail("File not found: " + filePath);
-            }
-
-            // 检查 ast-grep 是否可用
-            if (!AstGrepRunner.isAvailable()) {
-                return ToolOutput.fail("ast-grep (sg) is not installed. Install with: npm i -g @ast-grep/cli");
             }
 
             // 推断语言
@@ -114,7 +128,8 @@ public class AstRewriteTool implements Tool<AstRewriteTool.Input> {
             }
 
             // 执行 AST 级微创手术
-            AstGrepRunner.replace(filePath.toString(), input.pattern(), input.rewrite(), language);
+            replacement.apply(filePath.toString(), input.pattern(), input.rewrite(), language,
+                    context.governedExecutionToken());
 
             log.info("[AstRewrite] Surgical rewrite applied to {} | pattern: {} | rewrite: {}",
                     filePath.getFileName(), input.pattern(), input.rewrite());
@@ -122,8 +137,16 @@ public class AstRewriteTool implements Tool<AstRewriteTool.Input> {
                     + ". Pattern: " + input.pattern() + " → Rewrite: " + input.rewrite());
 
         } catch (RuntimeException e) {
+            String message = e.getMessage() == null ? "" : e.getMessage();
+            if (message.contains("governance_token_missing_or_reused")
+                    || message.contains("ast-grep (sg) not installed")) {
+                log.warn("[AstRewrite] reason=governance_or_dependency_rejected");
+                return ToolOutput.fail(message.contains("governance")
+                        ? "governance_token_missing_or_reused"
+                        : "ast_grep_unavailable");
+            }
             // 替换失败 — 这个异常会被 OmniMotherAgent 的自愈循环捕获！
-            log.warn("[AstRewrite] 重写失败: {}", e.getMessage());
+            log.warn("[AstRewrite] reason=rewrite_failed class={}", e.getClass().getSimpleName());
             throw e; // 重新抛出，让自愈引擎处理
         } catch (Exception e) {
             return ToolOutput.fail("AST rewrite error: " + e.getMessage());
@@ -167,5 +190,11 @@ public class AstRewriteTool implements Tool<AstRewriteTool.Input> {
                     + "\",\"language\":\"" + (language != null ? language : "")
                     + "\"}";
         }
+    }
+
+    @FunctionalInterface
+    interface GovernedReplacement {
+        void apply(String filePath, String pattern, String rewrite, String language,
+                   GovernedExecutionToken governanceToken);
     }
 }

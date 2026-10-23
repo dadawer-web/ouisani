@@ -1,6 +1,7 @@
 package com.ouisani.aios.core.remote;
 
 import com.google.gson.Gson;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -66,6 +67,21 @@ public final class ModalExecutor implements RemoteExecutor {
         if (config == null) return RemoteResult.configError("config is null");
         if (command == null || command.isBlank()) return RemoteResult.configError("command is empty");
 
+        // Keep the legacy RemoteExecutor surface source-compatible, but do
+        // not let it reach a configurable runner or leak Modal credentials.
+        // The fixed GovernedModalTool is the only path allowed to the CLI.
+        return RemoteResult.configError("modal_requires_governed_executor");
+    }
+
+    /** Execute Modal only after the fixed governed Tool has supplied a token. */
+    public RemoteResult executeGoverned(RemoteExecutorConfig config, String command,
+                                        String workingDir, GovernedExecutionToken token) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (command == null || command.isBlank()) return RemoteResult.configError("command is empty");
+        if (token == null || !(runner instanceof GovernedCommandRunner governedRunner)) {
+            return RemoteResult.configError("modal_requires_governed_executor");
+        }
+
         List<String> argv;
         Map<String, String> env;
         try {
@@ -76,25 +92,28 @@ public final class ModalExecutor implements RemoteExecutor {
         }
 
         long start = System.currentTimeMillis();
-        log.info("[ModalExecutor] 执行: app={}, fn={}, cmd={}",
-                config.modalAppPath(), config.modalFunctionName(), command);
+        log.info("[ModalExecutor] execute app={} function={} argvCount={}",
+                safe(config.modalAppPath()), safe(config.modalFunctionName()), argv.size());
 
-        CommandRunner.CommandResult r = runner.run(argv, env, null, config.timeoutSeconds());
+        CommandRunner.CommandResult r = governedRunner.runGoverned(
+                argv, env, null, config.timeoutSeconds(), token);
         long elapsed = System.currentTimeMillis() - start;
 
         if (r.timedOut()) {
-            log.warn("[ModalExecutor] 超时 ({}ms): app={}", elapsed, config.modalAppPath());
+            log.warn("[ModalExecutor] reason=timeout elapsedMs={} app={}",
+                    elapsed, safe(config.modalAppPath()));
             return RemoteResult.timeout(elapsed);
         }
 
         if (r.exitCode() == 0) {
             String parsed = parseStdout(r.stdout());
-            log.info("[ModalExecutor] 成功 ({}ms): app={}", elapsed, config.modalAppPath());
+            log.info("[ModalExecutor] completed elapsedMs={} app={}",
+                    elapsed, safe(config.modalAppPath()));
             return RemoteResult.success(parsed, elapsed);
         }
 
-        log.warn("[ModalExecutor] 失败 exit={} ({}ms): app={}, stderr={}",
-                r.exitCode(), elapsed, config.modalAppPath(), r.stderr());
+        log.warn("[ModalExecutor] reason=remote_exit exitCode={} elapsedMs={} app={}",
+                r.exitCode(), elapsed, safe(config.modalAppPath()));
         return RemoteResult.failure(r.exitCode(), r.stdout(), r.stderr(), elapsed);
     }
 
@@ -192,5 +211,9 @@ public final class ModalExecutor implements RemoteExecutor {
             }
         }
         return "";
+    }
+
+    private static String safe(String value) {
+        return value == null || value.isBlank() ? "<unset>" : value;
     }
 }

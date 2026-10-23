@@ -1,5 +1,6 @@
 package com.ouisani.aios.core.remote;
 
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -75,48 +76,9 @@ public final class SlurmExecutor implements RemoteExecutor {
         if (config == null) return RemoteResult.configError("config is null");
         if (command == null || command.isBlank()) return RemoteResult.configError("command is empty");
 
-        boolean remote = config.slurmViaLoginNode();
-        log.info("[SlurmExecutor] 提交作业: remote={}, partition={}, cpus={}, gpus={}, cmd={}",
-                remote, config.partition(), config.cpus(), config.gpus(), command);
-
-        // ── 1. submit（sbatch） ──
-        RemoteJobHandle handle;
-        try {
-            handle = submit(config, command, workingDir);
-        } catch (RemoteJobException e) {
-            // sbatch 失败 — submit 已 catch runSbatch 的失败并抛 RemoteJobException，转 configError 保持原语义
-            return RemoteResult.configError(e.getMessage());
-        }
-        log.info("[SlurmExecutor] 作业已提交: jobId={}", handle.jobId());
-
-        // ── 2. 轮询 poll 直到终态或总超时 ──
-        long deadline = handle.submittedAt() + config.timeoutSeconds() * 1000L;
-        RemoteJobSnapshot snap;
-        while (true) {
-            try {
-                Thread.sleep(pollIntervalMs);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                jobWorkingDirs.remove(handle.jobId());
-                return RemoteResult.failure(-1, "", "polling interrupted",
-                        System.currentTimeMillis() - handle.submittedAt());
-            }
-            snap = poll(config, handle);
-            if (snap.status().isTerminal()) {
-                break;
-            }
-            log.debug("[SlurmExecutor] 作业 {} 状态: {}", handle.jobId(), snap.status());
-            if (System.currentTimeMillis() >= deadline) {
-                long elapsed = System.currentTimeMillis() - handle.submittedAt();
-                log.warn("[SlurmExecutor] 作业 {} 总超时 ({}ms)", handle.jobId(), elapsed);
-                scancel(config, handle.jobId(), workingDir);
-                jobWorkingDirs.remove(handle.jobId());
-                return RemoteResult.timeout(elapsed);
-            }
-        }
-
-        // ── 3. retrieve（读输出 + 清理） ──
-        return retrieve(config, handle);
+        // Keep the legacy synchronous surface source-compatible, but do not
+        // let it submit a batch job without a canonical ActionEnvelope.
+        return RemoteResult.configError("slurm_requires_governed_executor");
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -128,8 +90,23 @@ public final class SlurmExecutor implements RemoteExecutor {
         if (config == null) throw new RemoteJobException("config is null");
         if (command == null || command.isBlank()) throw new RemoteJobException("command is empty");
 
+        // The legacy async surface remains source-compatible, but is
+        // fail-closed. The fixed Tool below is the only submit entry that can
+        // obtain the one-shot token after ActionGate and the Action Ledger.
+        throw new RemoteJobException("slurm_requires_governed_executor");
+    }
+
+    /** Submit one Slurm batch job after the fixed governed Tool has authorized it. */
+    public RemoteJobHandle submitGoverned(RemoteExecutorConfig config, String command,
+                                           String workingDir, GovernedExecutionToken token) {
+        if (config == null) throw new RemoteJobException("config is null");
+        if (command == null || command.isBlank()) throw new RemoteJobException("command is empty");
+        if (token == null || !(runner instanceof GovernedCommandRunner)) {
+            throw new RemoteJobException("slurm_requires_governed_executor");
+        }
+
         String script = buildBatchScript(config, command);
-        SlurmCommandOutcome sbatchOutcome = runSbatch(config, script, workingDir);
+        SlurmCommandOutcome sbatchOutcome = runSbatchGoverned(config, script, workingDir, token);
         if (!sbatchOutcome.success) {
             throw new RemoteJobException("sbatch failed: " + sbatchOutcome.result.errorMessage());
         }
@@ -141,42 +118,126 @@ public final class SlurmExecutor implements RemoteExecutor {
 
     @Override
     public RemoteJobSnapshot poll(RemoteExecutorConfig config, RemoteJobHandle handle) {
+        if (handle == null) throw new RemoteJobException("handle required");
+        // Keep the legacy polling surface source-compatible, but never let a
+        // caller reach sacct without an authorized action context.
+        return new RemoteJobSnapshot(handle, RemoteJobStatus.UNKNOWN, "",
+                "slurm_requires_governed_executor", 0L);
+    }
+
+    /** Poll one Slurm job after the fixed governed Tool has authorized it. */
+    public RemoteJobSnapshot pollGoverned(RemoteExecutorConfig config,
+                                           RemoteJobHandle handle,
+                                           GovernedExecutionToken token) {
+        if (config == null) throw new RemoteJobException("config is null");
+        if (handle == null) throw new RemoteJobException("handle required");
+        if (!isSafeJobId(handle.jobId())) throw new RemoteJobException("jobId invalid");
+        if (token == null || !(runner instanceof GovernedCommandRunner)) {
+            throw new RemoteJobException("slurm_requires_governed_executor");
+        }
+
         // sacct 按 jobId 全局查询，workingDir 不影响（传 null 即可）
-        SlurmCommandOutcome stateOutcome = runSacct(config, handle.jobId(), null);
+        SlurmCommandOutcome stateOutcome = runSacctGoverned(config, handle.jobId(), null, token);
         if (!stateOutcome.success) {
-            return new RemoteJobSnapshot(handle, RemoteJobStatus.UNKNOWN, "", "", 0L);
+            String reason = stateOutcome.result == null ? "slurm_poll_failed"
+                    : stateOutcome.result.errorMessage();
+            return new RemoteJobSnapshot(handle, RemoteJobStatus.UNKNOWN, "", reason, 0L);
         }
         String state = stateOutcome.jobId; // 复用字段名存 state
         RemoteJobStatus status = mapSlurmState(state);
         return new RemoteJobSnapshot(handle, status, "", "", 0L);
     }
 
+    /**
+     * Legacy cancellation compatibility surface.  A caller must use the fixed
+     * governed Tool so a cancellation is bound to identity, policy, approval
+     * and the durable Action Ledger before scancel is started.
+     */
+    public RemoteResult cancel(RemoteExecutorConfig config, RemoteJobHandle handle) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (handle == null) return RemoteResult.configError("handle required");
+        return RemoteResult.configError("slurm_requires_governed_executor");
+    }
+
+    /** Cancel one Slurm job after the fixed governed Tool has authorized it. */
+    public RemoteResult cancelGoverned(RemoteExecutorConfig config,
+                                       RemoteJobHandle handle,
+                                       String workingDir,
+                                       GovernedExecutionToken token) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (handle == null) return RemoteResult.configError("handle required");
+        if (!"slurm".equalsIgnoreCase(handle.executorType())
+                || !isSafeJobId(handle.jobId())) {
+            return RemoteResult.configError("slurm_job_handle_invalid");
+        }
+        if (token == null || !(runner instanceof GovernedCommandRunner)) {
+            return RemoteResult.configError("slurm_requires_governed_executor");
+        }
+        String effectiveWorkingDir = workingDir == null
+                ? jobWorkingDirs.getOrDefault(handle.jobId(), null) : workingDir;
+        return scancelGoverned(config, handle.jobId(), effectiveWorkingDir, token);
+    }
+
+    /** Read one Slurm output pair after the fixed governed Tool has authorized it. */
+    public RemoteResult readOutputGoverned(RemoteExecutorConfig config,
+                                           RemoteJobHandle handle,
+                                           String workingDir,
+                                           GovernedExecutionToken token) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (handle == null) return RemoteResult.configError("handle required");
+        if (!"slurm".equalsIgnoreCase(handle.executorType())
+                || !isSafeJobId(handle.jobId())) {
+            return RemoteResult.configError("slurm_job_handle_invalid");
+        }
+        if (token == null || !(runner instanceof GovernedCommandRunner)) {
+            return RemoteResult.configError("slurm_requires_governed_executor");
+        }
+        String effectiveWorkingDir = workingDir == null
+                ? jobWorkingDirs.getOrDefault(handle.jobId(), null) : workingDir;
+        return readOutputGovernedInternal(config, handle.jobId(), effectiveWorkingDir, token);
+    }
+
+    /**
+     * Legacy cleanup compatibility surface.  Removing Slurm output is still a
+     * real remote/process side effect and must be represented by a governed
+     * action before it can run.
+     */
+    public RemoteResult cleanup(RemoteExecutorConfig config, RemoteJobHandle handle) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (handle == null) return RemoteResult.configError("handle required");
+        return RemoteResult.configError("slurm_requires_governed_executor");
+    }
+
+    /** Remove one Slurm job's output files after governed authorization. */
+    public RemoteResult cleanupGoverned(RemoteExecutorConfig config,
+                                        RemoteJobHandle handle,
+                                        String workingDir,
+                                        GovernedExecutionToken token) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (handle == null) return RemoteResult.configError("handle required");
+        if (!"slurm".equalsIgnoreCase(handle.executorType())
+                || !isSafeJobId(handle.jobId())) {
+            return RemoteResult.configError("slurm_job_handle_invalid");
+        }
+        if (token == null || !(runner instanceof GovernedCommandRunner)) {
+            return RemoteResult.configError("slurm_requires_governed_executor");
+        }
+        String effectiveWorkingDir = workingDir == null
+                ? jobWorkingDirs.getOrDefault(handle.jobId(), null) : workingDir;
+        RemoteResult result = cleanupGovernedInternal(
+                config, handle.jobId(), effectiveWorkingDir, token);
+        if (result.success()) jobWorkingDirs.remove(handle.jobId());
+        return result;
+    }
+
     @Override
     public RemoteResult retrieve(RemoteExecutorConfig config, RemoteJobHandle handle) {
-        String workingDir = jobWorkingDirs.getOrDefault(handle.jobId(), null);
-        RemoteJobSnapshot snap = poll(config, handle);
-        SlurmCommandOutcome outputOutcome = readOutput(config, handle.jobId(), workingDir);
-        cleanup(config, handle.jobId(), workingDir);
-        jobWorkingDirs.remove(handle.jobId());
-
-        long elapsed = System.currentTimeMillis() - handle.submittedAt();
-        String stdout = outputOutcome.result.stdout();
-        String stderr = outputOutcome.result.stderr();
-
-        if (snap.status() == RemoteJobStatus.COMPLETED) {
-            log.info("[SlurmExecutor] 作业 {} COMPLETED ({}ms)", handle.jobId(), elapsed);
-            return RemoteResult.success(stdout, elapsed);
-        }
-        if (snap.status() == RemoteJobStatus.TIMEOUT) {
-            log.warn("[SlurmExecutor] 作业 {} TIMEOUT ({}ms)", handle.jobId(), elapsed);
-            return RemoteResult.timeout(elapsed);
-        }
-        // FAILED / CANCELLED / UNKNOWN
-        String stateLabel = snap.status() == RemoteJobStatus.UNKNOWN ? "UNKNOWN" : snap.status().name();
-        String errMsg = "slurm job " + handle.jobId() + " " + stateLabel
-                + (stderr != null && !stderr.isBlank() ? ": " + stderr.trim() : "");
-        log.warn("[SlurmExecutor] 作业 {} {}: {}", handle.jobId(), stateLabel, stderr);
-        return new RemoteResult(1, stdout, stderr, elapsed, false, errMsg);
+        if (config == null) return RemoteResult.configError("config is null");
+        if (handle == null) return RemoteResult.configError("handle required");
+        // Retrieval combines status, output access and cleanup.  Keeping this
+        // legacy surface fail-closed is necessary because it would otherwise
+        // invoke two ungoverned leaves after the raw poll has been denied.
+        return RemoteResult.configError("slurm_requires_governed_executor");
     }
 
     /**
@@ -252,15 +313,27 @@ public final class SlurmExecutor implements RemoteExecutor {
         }
     }
 
-    /** 提交作业：本地用 sbatch，远程用 ssh + heredoc。 */
+    /**
+     * Legacy submission leaf. It intentionally contains no side effect and
+     * stays as a named fail-closed compatibility point for old callers.
+     */
     private SlurmCommandOutcome runSbatch(RemoteExecutorConfig config, String script, String workingDir) {
+        return SlurmCommandOutcome.fail(RemoteResult.configError("slurm_requires_governed_executor"));
+    }
+
+    /** Submit one batch script after ActionGate/Action Ledger authorization. */
+    private SlurmCommandOutcome runSbatchGoverned(RemoteExecutorConfig config, String script, String workingDir, GovernedExecutionToken token) {
+        if (token == null || !(runner instanceof GovernedCommandRunner governedRunner)) {
+            return SlurmCommandOutcome.fail(
+                    RemoteResult.configError("slurm_requires_governed_executor"));
+        }
         if (config.slurmViaLoginNode()) {
             // 远程：通过 ssh + heredoc 把 script 喂给 sbatch --parsable
             String remoteCmd = "sbatch --parsable << 'AIOS_SBATCH_EOF'\n"
                     + script
                     + "AIOS_SBATCH_EOF";
             RemoteExecutorConfig sshCfg = deriveSshConfig(config);
-            RemoteResult r = sshExecutor.execute(sshCfg, remoteCmd, workingDir);
+            RemoteResult r = sshExecutor.executeGoverned(sshCfg, remoteCmd, workingDir, token);
             if (!r.success()) {
                 return SlurmCommandOutcome.fail(RemoteResult.failure(r.exitCode(), r.stdout(), r.stderr(), r.durationMs()));
             }
@@ -279,9 +352,9 @@ public final class SlurmExecutor implements RemoteExecutor {
             Files.writeString(tempScript, script);
             tempScript.toFile().setExecutable(true);
             File wd = workingDir != null ? new File(workingDir) : null;
-            CommandRunner.CommandResult r = runner.run(
+            CommandRunner.CommandResult r = governedRunner.runGoverned(
                     List.of("sbatch", "--parsable", tempScript.toString()),
-                    null, wd, config.timeoutSeconds());
+                    null, wd, config.timeoutSeconds(), token);
             if (r.timedOut()) {
                 return SlurmCommandOutcome.fail(RemoteResult.timeout(r.exitCode() >= 0 ? r.exitCode() : 0));
             }
@@ -305,92 +378,168 @@ public final class SlurmExecutor implements RemoteExecutor {
         }
     }
 
-    /** 查询作业状态：sacct -j <jobId> --format=State --noheader -P。 */
+    /**
+     * Legacy sacct leaf. It intentionally contains no side effect and stays
+     * as a named fail-closed compatibility point for old callers.
+     */
     private SlurmCommandOutcome runSacct(RemoteExecutorConfig config, String jobId, String workingDir) {
+        return SlurmCommandOutcome.fail(RemoteResult.configError("slurm_requires_governed_executor"));
+    }
+
+    /** 查询作业状态：sacct -j <jobId> --format=State --noheader -P。 */
+    private SlurmCommandOutcome runSacctGoverned(RemoteExecutorConfig config, String jobId, String workingDir, GovernedExecutionToken token) {
+        if (token == null || !(runner instanceof GovernedCommandRunner governedRunner)
+                || !isSafeJobId(jobId)) {
+            return SlurmCommandOutcome.fail(
+                    RemoteResult.configError("slurm_requires_governed_executor"));
+        }
         String sacctCmd = "sacct -j " + jobId + " --format=State --noheader -P | head -1";
         if (config.slurmViaLoginNode()) {
             RemoteExecutorConfig sshCfg = deriveSshConfig(config);
-            RemoteResult r = sshExecutor.execute(sshCfg, sacctCmd, workingDir);
+            RemoteResult r = sshExecutor.executeGoverned(sshCfg, sacctCmd, workingDir, token);
             if (!r.success()) {
                 return SlurmCommandOutcome.fail(r);
             }
             return SlurmCommandOutcome.ok(r.stdout().trim());
         }
         File wd = workingDir != null ? new File(workingDir) : null;
-        CommandRunner.CommandResult r = runner.run(
+        CommandRunner.CommandResult r = governedRunner.runGoverned(
                 List.of("sh", "-c", sacctCmd),
-                null, wd, Math.min(config.timeoutSeconds(), 60));
+                null, wd, Math.min(config.timeoutSeconds(), 60), token);
         if (r.timedOut() || r.exitCode() != 0) {
             return SlurmCommandOutcome.fail(RemoteResult.failure(
-                    r.exitCode(), r.stdout(), r.stderr(), 0));
+                r.exitCode(), r.stdout(), r.stderr(), 0));
         }
         return SlurmCommandOutcome.ok(r.stdout().trim());
     }
 
-    /** 读取作业输出文件 slurm-<jobId>.out。 */
-    private SlurmCommandOutcome readOutput(RemoteExecutorConfig config, String jobId, String workingDir) {
-        String catCmd = "cat slurm-" + jobId + ".out 2>/dev/null";
-        String errCmd = "cat slurm-" + jobId + ".err 2>/dev/null";
+    /** Slurm job identifiers are numeric; reject shell metacharacters before heredoc/argv construction. */
+    private static boolean isSafeJobId(String jobId) {
+        return jobId != null && jobId.matches("\\d+");
+    }
 
+    /**
+     * Legacy output leaf.  It intentionally contains no side effect and stays
+     * as a named fail-closed compatibility point for old callers.
+     */
+    private SlurmCommandOutcome readOutput(RemoteExecutorConfig config, String jobId, String workingDir) {
+        return SlurmCommandOutcome.fail(RemoteResult.configError("slurm_requires_governed_executor"));
+    }
+
+    /** Read stdout and stderr with one governed process/token boundary. */
+    private RemoteResult readOutputGovernedInternal(RemoteExecutorConfig config, String jobId,
+                                                     String workingDir, GovernedExecutionToken token) {
+        String outputCmd = "cat slurm-" + jobId + ".out 2>/dev/null; printf '\\n"
+                + OUTPUT_SEPARATOR + "\\n'; cat slurm-" + jobId + ".err 2>/dev/null";
         if (config.slurmViaLoginNode()) {
             RemoteExecutorConfig sshCfg = deriveSshConfig(config);
-            RemoteResult stdoutR = sshExecutor.execute(sshCfg, catCmd, workingDir);
-            RemoteResult stderrR = sshExecutor.execute(sshCfg, errCmd, workingDir);
-            RemoteResult combined = new RemoteResult(
-                    stdoutR.exitCode(),
-                    stdoutR.success() ? stdoutR.stdout() : "",
-                    stderrR.success() ? stderrR.stderr() : "",
-                    stdoutR.durationMs(),
-                    true,
-                    "");
-            return SlurmCommandOutcome.okWithResult(combined);
+            RemoteResult remote = sshExecutor.executeGoverned(sshCfg, outputCmd, workingDir, token);
+            return remote.success() ? splitOutput(remote.stdout(), remote.durationMs()) : remote;
         }
 
+        if (!(runner instanceof GovernedCommandRunner governedRunner)) {
+            return RemoteResult.configError("slurm_requires_governed_executor");
+        }
         File wd = workingDir != null ? new File(workingDir) : null;
-        CommandRunner.CommandResult stdoutR = runner.run(
-                List.of("sh", "-c", catCmd), null, wd, 30);
-        CommandRunner.CommandResult stderrR = runner.run(
-                List.of("sh", "-c", errCmd), null, wd, 30);
-        RemoteResult combined = new RemoteResult(
-                stdoutR.exitCode(),
-                stdoutR.stdout(),
-                stderrR.stdout(), // CommandRunner 把 stderr 合到 stdout，这里 errCmd 的输出在 stdout
-                0,
-                true,
-                "");
-        return SlurmCommandOutcome.okWithResult(combined);
+        CommandRunner.CommandResult local = governedRunner.runGoverned(
+                List.of("sh", "-c", outputCmd), null, wd,
+                Math.min(config.timeoutSeconds(), 30), token);
+        if (local.timedOut()) return RemoteResult.timeout(0L);
+        if (local.exitCode() != 0) {
+            return RemoteResult.failure(local.exitCode(), "", "", 0L);
+        }
+        return splitOutput(local.stdout(), 0L);
     }
 
-    /** 取消作业（best-effort，超时或异常时不影响主流程）。 */
-    private void scancel(RemoteExecutorConfig config, String jobId, String workingDir) {
+    private static final String OUTPUT_SEPARATOR = "AIOS_SLURM_OUTPUT_SEPARATOR";
+
+    private static RemoteResult splitOutput(String combined, long durationMs) {
+        String value = combined == null ? "" : combined;
+        int separator = value.indexOf(OUTPUT_SEPARATOR);
+        if (separator < 0) {
+            return RemoteResult.success(value, durationMs);
+        }
+        String stdout = value.substring(0, separator);
+        String stderr = value.substring(separator + OUTPUT_SEPARATOR.length());
+        if (stdout.endsWith("\n")) stdout = stdout.substring(0, stdout.length() - 1);
+        if (stderr.startsWith("\n")) stderr = stderr.substring(1);
+        return new RemoteResult(0, stdout, stderr, durationMs, true, "");
+    }
+
+    /**
+     * Legacy cancellation leaf.  It intentionally contains no side effect and
+     * stays as a named fail-closed compatibility point for old callers.
+     */
+    private RemoteResult scancel(RemoteExecutorConfig config, String jobId, String workingDir) {
+        return RemoteResult.configError("slurm_requires_governed_executor");
+    }
+
+    /** Cancel one job after ActionGate/Action Ledger authorization. */
+    private RemoteResult scancelGoverned(RemoteExecutorConfig config, String jobId,
+                                          String workingDir, GovernedExecutionToken token) {
+        if (token == null || !(runner instanceof GovernedCommandRunner governedRunner)
+                || !isSafeJobId(jobId)) {
+            return RemoteResult.configError("slurm_requires_governed_executor");
+        }
         try {
             if (config.slurmViaLoginNode()) {
                 RemoteExecutorConfig sshCfg = deriveSshConfig(config);
-                sshExecutor.execute(sshCfg, "scancel " + jobId, workingDir);
-            } else {
-                File wd = workingDir != null ? new File(workingDir) : null;
-                runner.run(List.of("scancel", jobId), null, wd, 30);
+                RemoteResult result = sshExecutor.executeGoverned(
+                        sshCfg, "scancel " + jobId, workingDir, token);
+                if (result.success()) return RemoteResult.success("", result.durationMs());
+                return RemoteResult.failure(result.exitCode(), "", "", result.durationMs());
             }
-        } catch (Exception e) {
-            log.warn("[SlurmExecutor] scancel 失败 (best-effort 忽略): jobId={}, err={}",
-                    jobId, e.getMessage());
+
+            File wd = workingDir != null ? new File(workingDir) : null;
+            CommandRunner.CommandResult result = governedRunner.runGoverned(
+                    List.of("scancel", jobId), null, wd,
+                    Math.min(config.timeoutSeconds(), 30), token);
+            if (result.timedOut()) return RemoteResult.timeout(0L);
+            if (result.exitCode() == 0) return RemoteResult.success("", 0L);
+            return RemoteResult.failure(result.exitCode(), "", "", 0L);
+        } catch (Exception failure) {
+            log.warn("[SlurmExecutor] reason=slurm_cancel_failed class={}",
+                    failure.getClass().getSimpleName());
+            return RemoteResult.configError("slurm_cancel_failed");
         }
     }
 
-    /** 清理输出文件（best-effort）。 */
-    private void cleanup(RemoteExecutorConfig config, String jobId, String workingDir) {
+    /**
+     * Legacy cleanup leaf.  It intentionally contains no side effect and
+     * stays as a named fail-closed compatibility point for old callers.
+     */
+    private RemoteResult cleanup(RemoteExecutorConfig config, String jobId, String workingDir) {
+        return RemoteResult.configError("slurm_requires_governed_executor");
+    }
+
+    /** Remove output files with one governed process/token boundary. */
+    private RemoteResult cleanupGovernedInternal(RemoteExecutorConfig config, String jobId,
+                                                 String workingDir, GovernedExecutionToken token) {
+        if (token == null || !(runner instanceof GovernedCommandRunner governedRunner)
+                || !isSafeJobId(jobId)) {
+            return RemoteResult.configError("slurm_requires_governed_executor");
+        }
+        String rmCmd = "rm -f slurm-" + jobId + ".out slurm-" + jobId + ".err";
         try {
-            String rmCmd = "rm -f slurm-" + jobId + ".out slurm-" + jobId + ".err";
             if (config.slurmViaLoginNode()) {
                 RemoteExecutorConfig sshCfg = deriveSshConfig(config);
-                sshExecutor.execute(sshCfg, rmCmd, workingDir);
-            } else {
-                File wd = workingDir != null ? new File(workingDir) : null;
-                runner.run(List.of("sh", "-c", rmCmd), null, wd, 30);
+                RemoteResult result = sshExecutor.executeGoverned(
+                        sshCfg, rmCmd, workingDir, token);
+                if (result.success()) return RemoteResult.success("", result.durationMs());
+                return RemoteResult.failure(result.exitCode(), "", "", result.durationMs());
             }
-        } catch (Exception e) {
-            log.debug("[SlurmExecutor] cleanup 失败 (best-effort 忽略): jobId={}, err={}",
-                    jobId, e.getMessage());
+
+            File wd = workingDir != null ? new File(workingDir) : null;
+            CommandRunner.CommandResult result = governedRunner.runGoverned(
+                    List.of("sh", "-c", rmCmd), null, wd,
+                    Math.min(config.timeoutSeconds(), 30), token);
+            if (result.timedOut()) return RemoteResult.timeout(0L);
+            if (result.exitCode() == 0) return RemoteResult.success("", 0L);
+            return RemoteResult.failure(result.exitCode(), "", "", 0L);
+        } catch (Exception failure) {
+            log.warn("[SlurmExecutor] reason=slurm_cleanup_failed class={}",
+                    failure.getClass().getSimpleName());
+            return RemoteResult.configError("slurm_cleanup_failed");
         }
     }
 

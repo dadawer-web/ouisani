@@ -1,5 +1,7 @@
 package com.ouisani.aios.core;
 
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import com.ouisani.aios.core.llm.LlmProvider;
 import com.ouisani.aios.drivers.llm.OpenAiAdapter;
 import com.ouisani.aios.vfs.MutableFileNode;
@@ -33,6 +35,8 @@ import org.slf4j.LoggerFactory;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
  * 虚拟文件系统管理器 — AIOS 的 VFS 层，统一管理所有虚拟设备、文件和命名空间。
@@ -80,6 +84,7 @@ public final class VfsManager {
     // ── 文件访问记录器（注入式，借鉴 CompactCutoffGuard 注入模式） ──
     // null 时所有 hook 跳过，零回归
     private volatile FileAccessRecorder fileAccessRecorder;
+    private static final AtomicBoolean LEGACY_WRITE_WARNING_PRINTED = new AtomicBoolean(false);
 
     public boolean isDiskDegraded() { return diskDegraded; }
 
@@ -800,6 +805,7 @@ public final class VfsManager {
      * @return true 写入成功
      */
     public boolean writeText(String path, String content) {
+        warnLegacyWriteFacade();
         return writeText(path, content, null);
     }
 
@@ -815,11 +821,88 @@ public final class VfsManager {
      * @return true 写入成功
      */
     public boolean writeText(String path, String content, String ownerTenantId) {
+        warnLegacyWriteFacade();
         VfsRateLimiter.instance().checkWrite(path); // 资源层限流：超限抛 SecurityException + 双写审计
         boolean success = writeTextInternal(path, content, ownerTenantId);
         // R1: Provenance 追溯 — best-effort，不影响主流程
         com.ouisani.aios.core.provenance.ProvenanceHook.onWrite(path, content, success);
         return success;
+    }
+
+    /**
+     * Governed VFS mutation entry.  The action envelope is explicit so the
+     * VFS does not infer identity from a current thread, singleton, or
+     * "current run" variable.  Legacy {@link #writeText(String, String)}
+     * remains for compatibility and emits a deprecation warning.
+     */
+    @Deprecated
+    public boolean writeTextGoverned(String path, String content, String ownerTenantId,
+                                     ActionEnvelope action, BooleanSupplier digestStillValid) {
+        log.warn("[VFS] reason=governance_token_required operation=write");
+        return false;
+    }
+
+    /**
+     * Governed VFS mutation with the one-shot marker issued by
+     * {@link com.ouisani.aios.core.action.GovernedToolExecutor}.  The marker
+     * is consumed before the VFS tree or HostSourceNode is mutated; legacy
+     * overloads remain deny-only for source compatibility.
+     */
+    public boolean writeTextGoverned(String path, String content, String ownerTenantId,
+                                     ActionEnvelope action, GovernedExecutionToken token,
+                                     BooleanSupplier digestStillValid) {
+        String denial = governedWriteDenial(path, action, token, digestStillValid);
+        if (denial != null) {
+            log.warn("[VFS] reason=governed_write_denied code={}", denial);
+            return false;
+        }
+        if (!token.consume()) {
+            log.warn("[VFS] reason=governance_token_reused operation=write");
+            return false;
+        }
+        VfsRateLimiter.instance().checkWrite(path);
+        boolean success = writeTextInternal(path, content, ownerTenantId, action, token);
+        com.ouisani.aios.core.provenance.ProvenanceHook.onWrite(path, content, success);
+        return success;
+    }
+
+    private static String governedWriteDenial(String path, ActionEnvelope action,
+                                              GovernedExecutionToken token,
+                                              BooleanSupplier digestStillValid) {
+        if (action == null) return "missing_action_envelope";
+        if (token == null) return "governance_token_required";
+        if (!token.matches(action)) return "governance_token_mismatch";
+        if (action.agentId() == null || action.agentId().isBlank()) return "missing_agent_identity";
+        if (action.workflowId() == null || action.workflowId().isBlank()) return "missing_workflow_identity";
+        if (action.isReadOnlyAction()) return "read_only_action_mutation";
+        if (action.isExpired(System.currentTimeMillis())) return "action_expired";
+        if (digestStillValid == null) return "missing_digest_validator";
+        try {
+            if (!digestStillValid.getAsBoolean()) return "action_digest_invalid";
+        } catch (RuntimeException e) {
+            return "action_digest_invalid";
+        }
+        if (path == null || path.isBlank()) return "missing_file_target";
+        if (action.target() == null || action.target().isBlank()) return "missing_file_target_scope";
+        String requested = normalizeGovernedPath(path);
+        String scope = normalizeGovernedPath(action.target());
+        return requested.equals(scope) || requested.startsWith(scope.endsWith("/") ? scope : scope + "/")
+                ? null : "file_target_out_of_scope";
+    }
+
+    private static String normalizeGovernedPath(String value) {
+        String normalized = value.trim().replace('\\', '/');
+        while (normalized.contains("//")) normalized = normalized.replace("//", "/");
+        if (normalized.length() > 1 && normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
+    }
+
+    private static void warnLegacyWriteFacade() {
+        if (LEGACY_WRITE_WARNING_PRINTED.compareAndSet(false, true)) {
+            log.warn("[VFS] reason=LEGACY_UNGOVERNED_WRITE_FACADE; use writeTextGoverned for product actions");
+        }
     }
 
     /**
@@ -829,6 +912,12 @@ public final class VfsManager {
      * （如系统内部写入 .aios/provenance.jsonl 自身时避免递归）。
      */
     private boolean writeTextInternal(String path, String content, String ownerTenantId) {
+        return writeTextInternal(path, content, ownerTenantId, null, null);
+    }
+
+    private boolean writeTextInternal(String path, String content, String ownerTenantId,
+                                      ActionEnvelope action, GovernedExecutionToken token) {
+        boolean governed = action != null && token != null;
         rwLock.writeLock().lock();
         try {
             if (!initialized) {
@@ -849,7 +938,9 @@ public final class VfsManager {
                     log.warn("[VFS] writeText 被拒绝: 无写入权限 '{}'", resolved);
                     return false;
                 }
-                boolean ok = existing.write(content);
+                boolean ok = existing instanceof HostSourceNode host
+                        ? governed && host.writeAfterGovernance(content, action, token)
+                        : existing.write(content);
                 if (ok) {
                     log.debug("[VFS] writeText: 字符数 {} -> '{}'", content.length(), resolved);
                 }
@@ -874,23 +965,20 @@ public final class VfsManager {
                 }
                 String physicalFilePath = physicalDir + relativePath;
 
+                if (!governed) {
+                    log.warn("[VFS] reason=canonical_host_file_write_required operation=write");
+                    return false;
+                }
                 HostSourceNode hostNode = new HostSourceNode(resolved, physicalFilePath);
                 hostNode.setOwnerTenantId(ownerTenantId);
-                boolean ok = hostNode.write(content);
+                boolean ok = hostNode.writeAfterGovernance(content, action, token);
                 if (!ok) {
-                    // 磁盘写入失败，降级为纯内存模式
+                    // A governed host write cannot silently downgrade to an
+                    // in-memory node: that would report success without the
+                    // requested durable side effect.
                     diskDegraded = true;
-                    log.warn("[VFS] 磁盘写入失败，已降级为纯内存模式。后续写入仅在内存中生效。");
-                    // 回退到 MutableFileNode（内存）
-                    MutableFileNode memNode = new MutableFileNode(resolved);
-                    memNode.setOwnerTenantId(ownerTenantId);
-                    memNode.write(content);
-                    pathTree.put(resolved, memNode);
-                    log.info("[VFS] writeText: 磁盘写入失败，已回退至 MutableFileNode '{}'，字符数 {}", resolved, content.length());
-                    if (fileAccessRecorder != null) {
-                        fileAccessRecorder.touchEdit(resolved, System.currentTimeMillis());
-                    }
-                    return true;
+                    log.warn("[VFS] reason=governed_host_file_write_failed operation=write");
+                    return false;
                 }
                 pathTree.put(resolved, hostNode);
                 log.info("[VFS] writeText: 已创建 HostSourceNode '{}'，字符数 {} → 物理路径: {}", resolved, content.length(), physicalFilePath);

@@ -133,7 +133,12 @@ public class OperatorAgent extends AbstractAgent {
 
     /** Dify 风格构造函数：DAG 引擎按节点级调度时使用 */
     public OperatorAgent(WorkflowNode node, WorkflowContext context) {
-        super("Operator", ProcessPriority.REALTIME, 100000);
+        this(node, context, "Operator");
+    }
+
+    /** Canonical Run identity used by the WorkflowEngine compatibility leaf. */
+    public OperatorAgent(WorkflowNode node, WorkflowContext context, String agentId) {
+        super(agentId, ProcessPriority.REALTIME, 100000);
         this.manifest = new WorkflowManifest(
                 context.getWorkflowId() + "_" + node.instanceId(),
                 List.of(node), List.of(), List.of(), node.executor());

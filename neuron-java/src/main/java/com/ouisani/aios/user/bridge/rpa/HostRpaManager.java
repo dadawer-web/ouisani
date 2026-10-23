@@ -3,6 +3,8 @@ package com.ouisani.aios.user.bridge.rpa;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.ouisani.aios.core.action.GovernedExecutionToken;
+
 import javax.imageio.ImageIO;
 import java.awt.*;
 import java.awt.datatransfer.Clipboard;
@@ -11,8 +13,10 @@ import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -65,6 +69,12 @@ public final class HostRpaManager {
 
     private final Robot robot;
     private final Dimension screenSize;
+    private final NativeWindowCommandSender windowCommandSender;
+    private final NativeWindowActivationSender windowActivationSender;
+    private final NativeWindowListSender windowListSender;
+    private final NativeWindowMinimizeSender windowMinimizeSender;
+    private final NativeWindowMaximizeSender windowMaximizeSender;
+    private final NativeWindowProcessStarter windowProcessStarter;
 
     /** 最近一次发送给模型的截图尺寸（缩放后），用于坐标映射 */
     private volatile int sentW = 0;
@@ -73,6 +83,100 @@ public final class HostRpaManager {
     private volatile boolean initialized = false;
 
     private HostRpaManager() {
+        this(null, true);
+    }
+
+    /**
+     * Injectable constructor used by deterministic boundary tests.  The
+     * production singleton always uses the real host initialization and
+     * command sender; tests can keep the same leaf contract without starting
+     * wmctrl or touching a desktop.
+     */
+    HostRpaManager(NativeWindowCommandSender windowCommandSender, boolean initializeHost) {
+        this(windowCommandSender, null, null, null, null, initializeHost);
+    }
+
+    /**
+     * Injectable window-operation seams used by deterministic boundary tests.
+     */
+    HostRpaManager(NativeWindowCommandSender windowCommandSender,
+                   NativeWindowActivationSender windowActivationSender,
+                   boolean initializeHost) {
+        this(windowCommandSender, windowActivationSender, null, null, null, initializeHost);
+    }
+
+    /**
+     * Injectable window-operation seams used by deterministic boundary tests.
+     */
+    HostRpaManager(NativeWindowCommandSender windowCommandSender,
+                   NativeWindowActivationSender windowActivationSender,
+                   NativeWindowListSender windowListSender,
+                   boolean initializeHost) {
+        this(windowCommandSender, windowActivationSender, windowListSender, null, null, initializeHost);
+    }
+
+    /**
+     * Injectable window-operation seams used by deterministic boundary tests.
+     */
+    HostRpaManager(NativeWindowCommandSender windowCommandSender,
+                   NativeWindowActivationSender windowActivationSender,
+                   NativeWindowListSender windowListSender,
+                   NativeWindowMinimizeSender windowMinimizeSender,
+                   boolean initializeHost) {
+        this(windowCommandSender, windowActivationSender, windowListSender,
+                windowMinimizeSender, null, initializeHost);
+    }
+
+    /**
+     * Injectable window-operation seams used by deterministic boundary tests.
+     */
+    HostRpaManager(NativeWindowCommandSender windowCommandSender,
+                   NativeWindowActivationSender windowActivationSender,
+                   NativeWindowListSender windowListSender,
+                   NativeWindowMinimizeSender windowMinimizeSender,
+                   NativeWindowMaximizeSender windowMaximizeSender,
+                   boolean initializeHost) {
+        this(windowCommandSender, windowActivationSender, windowListSender,
+                windowMinimizeSender, windowMaximizeSender,
+                HostRpaManager::startNativeProcess, initializeHost);
+    }
+
+    /**
+     * Injectable native process seam for the exact window Process boundaries.
+     * The production default points at {@link #startNativeProcess(List)};
+     * tests can verify the command without touching a desktop or starting
+     * wmctrl.
+     */
+    HostRpaManager(NativeWindowCommandSender windowCommandSender,
+                   NativeWindowActivationSender windowActivationSender,
+                   NativeWindowListSender windowListSender,
+                   NativeWindowMinimizeSender windowMinimizeSender,
+                   NativeWindowMaximizeSender windowMaximizeSender,
+                   NativeWindowProcessStarter windowProcessStarter,
+                   boolean initializeHost) {
+        this.windowCommandSender = windowCommandSender == null
+                ? this::executeCloseWindowCommandAfterGovernance
+                : windowCommandSender;
+        this.windowActivationSender = windowActivationSender == null
+                ? this::executeActivateWindowCommandAfterGovernance
+                : windowActivationSender;
+        this.windowListSender = windowListSender == null
+                ? this::executeListWindowsCommandAfterGovernance
+                : windowListSender;
+        this.windowMinimizeSender = windowMinimizeSender == null
+                ? this::executeMinimizeWindowCommandAfterGovernance
+                : windowMinimizeSender;
+        this.windowMaximizeSender = windowMaximizeSender == null
+                ? this::executeMaximizeWindowCommandAfterGovernance
+                : windowMaximizeSender;
+        this.windowProcessStarter = windowProcessStarter == null
+                ? HostRpaManager::startNativeProcess : windowProcessStarter;
+        if (!initializeHost) {
+            this.robot = null;
+            this.screenSize = new Dimension(0, 0);
+            return;
+        }
+
         // Wayland/X11 兼容：确保 DISPLAY 环境变量已设置
         if (System.getenv("DISPLAY") == null || System.getenv("DISPLAY").isBlank()) {
             // 尝试自动检测 XWayland 显示号
@@ -571,98 +675,311 @@ public final class HostRpaManager {
     }
 
     /**
-     * 列出所有可见窗口 — 通过 X11 wmctrl 命令实现。
-     * <p>
-     * 返回格式：每行一个窗口 "窗口ID 标题 (x,y,w,h)"
+     * Legacy window listing is deliberately fail-closed. Window titles are
+     * host data and the process used to obtain them still needs governance.
+     *
+     * @deprecated use {@link #listWindowsGoverned(SecurityToken,
+     * GovernedExecutionToken)}
      */
+    @Deprecated
     public String listWindows(SecurityToken token) {
+        return "Window listing unavailable: governance_context_required";
+    }
+
+    /**
+     * Lists windows after the host privilege check and one-shot governance
+     * marker have succeeded.
+     */
+    public String listWindowsGoverned(SecurityToken token,
+                                      GovernedExecutionToken governanceToken) {
         requireSysAdmin(token);
+        if (governanceToken == null || !governanceToken.consume()) {
+            return "Window listing unavailable: governance_token_missing_or_reused";
+        }
+        return listWindowsAfterGovernance();
+    }
+
+    private String listWindowsAfterGovernance() {
         try {
-            ProcessBuilder pb = new ProcessBuilder("wmctrl", "-l", "-p");
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
+            return windowListSender.list();
+        } catch (RuntimeException failure) {
+            log.warn("[RPA Bridge] reason=list_windows_failed class={}",
+                    failure.getClass().getSimpleName());
+            return "Window listing unavailable: command_failed";
+        }
+    }
+
+    private String executeListWindowsCommandAfterGovernance() {
+        try {
+            Process p = windowProcessStarter.start(List.of("wmctrl", "-l", "-p"));
             String output = new String(p.getInputStream().readAllBytes());
             p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
             return output.isBlank() ? "No windows found (wmctrl may not be installed)" : output;
-        } catch (Exception e) {
-            // 降级：尝试 xdotool
+        } catch (Exception failure) {
+            // 降级：尝试 xdotool；仍处于同一受治理查询叶子内。
             try {
-                ProcessBuilder pb = new ProcessBuilder("xdotool", "search", "--onlyvisible", "--name", ".*");
-                pb.redirectErrorStream(true);
-                Process p = pb.start();
+                Process p = windowProcessStarter.start(
+                        List.of("xdotool", "search", "--onlyvisible", "--name", ".*"));
                 String output = new String(p.getInputStream().readAllBytes());
                 p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
                 return output.isBlank() ? "No windows found" : output;
-            } catch (Exception e2) {
-                return "Window listing unavailable: " + e.getMessage();
+            } catch (Exception ignored) {
+                return "Window listing unavailable: command_failed";
             }
         }
     }
 
     /**
-     * 激活窗口（将窗口置顶）— 通过 wmctrl 实现。
+     * Legacy activate-window entry is deliberately fail-closed. A
+     * {@link SecurityToken} alone is not an Action/Policy/Approval decision
+     * and must not start a host process.
+     *
+     * @deprecated use {@link #activateWindowGoverned(SecurityToken, String,
+     * GovernedExecutionToken)}
      */
+    @Deprecated
     public boolean activateWindow(SecurityToken token, String windowTitle) {
+        log.warn("[RPA Bridge] reason=governance_context_required operation=activate_window");
+        return false;
+    }
+
+    /**
+     * Activates one window after the existing host privilege check and the
+     * one-shot marker installed by GovernedToolExecutor have succeeded.
+     */
+    public boolean activateWindowGoverned(SecurityToken token,
+                                           String windowTitle,
+                                           GovernedExecutionToken governanceToken) {
         requireSysAdmin(token);
+        if (governanceToken == null || !governanceToken.consume()) {
+            log.warn("[RPA Bridge] reason=governance_token_missing_or_reused operation=activate_window");
+            return false;
+        }
+        if (windowTitle == null || windowTitle.isBlank()) {
+            log.warn("[RPA Bridge] reason=window_title_required operation=activate_window");
+            return false;
+        }
+        return activateWindowAfterGovernance(windowTitle.trim());
+    }
+
+    private boolean activateWindowAfterGovernance(String windowTitle) {
         try {
-            ProcessBuilder pb = new ProcessBuilder("wmctrl", "-a", windowTitle);
-            Process p = pb.start();
+            return windowActivationSender.activate(windowTitle);
+        } catch (RuntimeException failure) {
+            log.warn("[RPA Bridge] reason=activate_window_failed class={}",
+                    failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    /**
+     * Legacy close-window entry is deliberately fail-closed.  A
+     * {@link SecurityToken} alone is not an Action/Policy/Approval decision
+     * and must not start a host process.
+     *
+     * @deprecated use {@link #closeWindowGoverned(SecurityToken, String,
+     * GovernedExecutionToken)}
+     */
+    @Deprecated
+    public boolean closeWindow(SecurityToken token, String windowTitle) {
+        log.warn("[RPA Bridge] reason=governance_context_required operation=close_window");
+        return false;
+    }
+
+    /**
+     * Closes one window after both the existing host SYS_ADMIN check and the
+     * one-shot marker installed by GovernedToolExecutor have succeeded.
+     */
+    public boolean closeWindowGoverned(SecurityToken token,
+                                       String windowTitle,
+                                       GovernedExecutionToken governanceToken) {
+        requireSysAdmin(token);
+        if (governanceToken == null || !governanceToken.consume()) {
+            log.warn("[RPA Bridge] reason=governance_token_missing_or_reused operation=close_window");
+            return false;
+        }
+        if (windowTitle == null || windowTitle.isBlank()) {
+            log.warn("[RPA Bridge] reason=window_title_required operation=close_window");
+            return false;
+        }
+        return closeWindowAfterGovernance(windowTitle.trim());
+    }
+
+    private boolean closeWindowAfterGovernance(String windowTitle) {
+        try {
+            return windowCommandSender.close(windowTitle);
+        } catch (RuntimeException failure) {
+            log.warn("[RPA Bridge] reason=close_window_failed class={}",
+                    failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private boolean executeCloseWindowCommandAfterGovernance(String windowTitle) {
+        try {
+            Process p = windowProcessStarter.start(List.of("wmctrl", "-c", windowTitle));
             boolean ok = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
             return ok && p.exitValue() == 0;
-        } catch (Exception e) {
-            // 降级：尝试 xdotool
+        } catch (Exception failure) {
+            return false;
+        }
+    }
+
+    /** The only native ProcessBuilder leaf for the migrated window operation paths. */
+    private static Process startNativeProcess(List<String> command) throws IOException {
+        ProcessBuilder process = new ProcessBuilder(command);
+        process.redirectErrorStream(true);
+        return process.start();
+    }
+
+    private boolean executeActivateWindowCommandAfterGovernance(String windowTitle) {
+        try {
+            Process p = windowProcessStarter.start(List.of("wmctrl", "-a", windowTitle));
+            boolean ok = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+            return ok && p.exitValue() == 0;
+        } catch (Exception failure) {
+            // 降级：尝试 xdotool；仍处于同一受治理叶子内。
             try {
-                ProcessBuilder pb = new ProcessBuilder("xdotool", "search", "--name", windowTitle, "windowactivate");
-                Process p = pb.start();
+                Process p = windowProcessStarter.start(
+                        List.of("xdotool", "search", "--name", windowTitle, "windowactivate"));
                 boolean ok = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
                 return ok && p.exitValue() == 0;
-            } catch (Exception e2) {
+            } catch (Exception ignored) {
                 return false;
             }
         }
     }
 
-    /**
-     * 关闭窗口 — 通过 wmctrl 实现。
-     */
-    public boolean closeWindow(SecurityToken token, String windowTitle) {
-        requireSysAdmin(token);
-        try {
-            ProcessBuilder pb = new ProcessBuilder("wmctrl", "-c", windowTitle);
-            Process p = pb.start();
-            boolean ok = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
-            return ok && p.exitValue() == 0;
-        } catch (Exception e) {
-            return false;
-        }
+    @FunctionalInterface
+    interface NativeWindowCommandSender {
+        boolean close(String windowTitle);
+    }
+
+    @FunctionalInterface
+    interface NativeWindowActivationSender {
+        boolean activate(String windowTitle);
+    }
+
+    @FunctionalInterface
+    interface NativeWindowListSender {
+        String list();
+    }
+
+    @FunctionalInterface
+    interface NativeWindowMinimizeSender {
+        boolean minimize(String windowTitle);
+    }
+
+    @FunctionalInterface
+    interface NativeWindowMaximizeSender {
+        boolean maximize(String windowTitle);
+    }
+
+    @FunctionalInterface
+    interface NativeWindowProcessStarter {
+        Process start(List<String> command) throws Exception;
     }
 
     /**
-     * 最小化窗口 — 通过 xdotool 实现。
+     * Legacy minimize-window entry is deliberately fail-closed.
+     *
+     * @deprecated use {@link #minimizeWindowGoverned(SecurityToken, String,
+     * GovernedExecutionToken)}
      */
+    @Deprecated
     public boolean minimizeWindow(SecurityToken token, String windowTitle) {
+        log.warn("[RPA Bridge] reason=governance_context_required operation=minimize_window");
+        return false;
+    }
+
+    /**
+     * Minimizes one window after the existing host privilege check and the
+     * one-shot marker installed by GovernedToolExecutor have succeeded.
+     */
+    public boolean minimizeWindowGoverned(SecurityToken token,
+                                          String windowTitle,
+                                          GovernedExecutionToken governanceToken) {
         requireSysAdmin(token);
+        if (governanceToken == null || !governanceToken.consume()) {
+            log.warn("[RPA Bridge] reason=governance_token_missing_or_reused operation=minimize_window");
+            return false;
+        }
+        if (windowTitle == null || windowTitle.isBlank()) {
+            log.warn("[RPA Bridge] reason=window_title_required operation=minimize_window");
+            return false;
+        }
+        return minimizeWindowAfterGovernance(windowTitle.trim());
+    }
+
+    private boolean minimizeWindowAfterGovernance(String windowTitle) {
         try {
-            ProcessBuilder pb = new ProcessBuilder("xdotool", "search", "--name", windowTitle, "windowminimize");
-            Process p = pb.start();
+            return windowMinimizeSender.minimize(windowTitle);
+        } catch (RuntimeException failure) {
+            log.warn("[RPA Bridge] reason=minimize_window_failed class={}",
+                    failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private boolean executeMinimizeWindowCommandAfterGovernance(String windowTitle) {
+        try {
+            Process p = windowProcessStarter.start(
+                    List.of("xdotool", "search", "--name", windowTitle, "windowminimize"));
             boolean ok = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
             return ok && p.exitValue() == 0;
-        } catch (Exception e) {
+        } catch (Exception failure) {
             return false;
         }
     }
 
     /**
-     * 最大化窗口 — 通过 wmctrl 实现。
+     * Legacy maximize-window entry is deliberately fail-closed.
+     *
+     * @deprecated use {@link #maximizeWindowGoverned(SecurityToken, String,
+     * GovernedExecutionToken)}
      */
+    @Deprecated
     public boolean maximizeWindow(SecurityToken token, String windowTitle) {
+        log.warn("[RPA Bridge] reason=governance_context_required operation=maximize_window");
+        return false;
+    }
+
+    /**
+     * Maximizes one window after the existing host privilege check and the
+     * one-shot marker installed by GovernedToolExecutor have succeeded.
+     */
+    public boolean maximizeWindowGoverned(SecurityToken token,
+                                          String windowTitle,
+                                          GovernedExecutionToken governanceToken) {
         requireSysAdmin(token);
+        if (governanceToken == null || !governanceToken.consume()) {
+            log.warn("[RPA Bridge] reason=governance_token_missing_or_reused operation=maximize_window");
+            return false;
+        }
+        if (windowTitle == null || windowTitle.isBlank()) {
+            log.warn("[RPA Bridge] reason=window_title_required operation=maximize_window");
+            return false;
+        }
+        return maximizeWindowAfterGovernance(windowTitle.trim());
+    }
+
+    private boolean maximizeWindowAfterGovernance(String windowTitle) {
         try {
-            ProcessBuilder pb = new ProcessBuilder("wmctrl", "-r", windowTitle, "-b", "add,maximized_vert,maximized_horz");
-            Process p = pb.start();
+            return windowMaximizeSender.maximize(windowTitle);
+        } catch (RuntimeException failure) {
+            log.warn("[RPA Bridge] reason=maximize_window_failed class={}",
+                    failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private boolean executeMaximizeWindowCommandAfterGovernance(String windowTitle) {
+        try {
+            Process p = windowProcessStarter.start(List.of(
+                    "wmctrl", "-r", windowTitle, "-b", "add,maximized_vert,maximized_horz"));
             boolean ok = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
             return ok && p.exitValue() == 0;
-        } catch (Exception e) {
+        } catch (Exception failure) {
             return false;
         }
     }

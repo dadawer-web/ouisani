@@ -3,9 +3,9 @@ package com.ouisani.aios.user.apps.redteam;
 import com.ouisani.aios.core.ProcessPriority;
 import com.ouisani.aios.core.network.EventBus;
 import com.ouisani.aios.core.security.redteam.SecurityModule;
+import com.ouisani.aios.core.security.redteam.SecurityAuditReportContext;
+import com.ouisani.aios.core.security.redteam.SecurityAuditReportMessageSender;
 import com.ouisani.aios.core.security.redteam.VulnerabilityReport;
-import com.ouisani.aios.core.team.MailMessage;
-import com.ouisani.aios.core.team.TeamRegistry;
 import com.ouisani.aios.user.sdk.AbstractAgent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.time.Instant;
 
 /**
  * 安全审计官 — 第三大母体 (Security_Auditor / Red_Team_Agent)。
@@ -80,6 +81,12 @@ public class SecurityAuditorAgent extends AbstractAgent {
     private String targetAppUrl;
     private String targetAppPort;
     private String developerAgentId;
+
+    /** Explicitly injected only by a canonical Run composition. */
+    private volatile SecurityAuditReportMessageSender canonicalReportSender;
+
+    /** Run/identity/delegation scope required before a report can be sent. */
+    private volatile SecurityAuditReportContext canonicalReportContext;
 
     /**
      * 构造安全审计官。
@@ -347,25 +354,83 @@ public class SecurityAuditorAgent extends AbstractAgent {
         summary.append("| 中危 | ").append(medium).append(" |\n");
         summary.append("| 低危 | ").append(low).append(" |\n");
 
-        // 通过 AgentMailbox 发送战报给开发 Agent
+        // 通过 canonical AgentMessage RESULT 发送战报给开发 Agent。
+        // 没有显式 Run/identity/delegation context 时 publishReport 固定拒绝；
+        // 不再回退到 TeamRegistry 或构造自由文本 MailMessage。
         if (developerAgentId != null && !developerAgentId.isBlank()) {
-            MailMessage warReport = new MailMessage(
-                    agentId,
-                    developerAgentId,
-                    MailMessage.MessageType.TASK_ASSIGN,
-                    summary.toString(),
-                    MailMessage.Priority.HIGH
-            );
-            TeamRegistry.getInstance().dispatch(warReport);
-            log.info("[Security_Auditor] 战报已发送给 {}", developerAgentId);
-            System.out.printf("  📨 [Security_Auditor] 战报已发送给 %s — %d 个漏洞%n",
-                    developerAgentId, reports.size());
+            SecurityAuditReportMessageSender.DeliveryResult delivery = publishReport(
+                    summary.toString(), Instant.now());
+            if (delivery != null && delivery.accepted()) {
+                log.info("[Security_Auditor] canonical 战报已发送给 {}", developerAgentId);
+                System.out.printf("  📨 [Security_Auditor] 战报已发送给 %s — %d 个漏洞%n",
+                        developerAgentId, reports.size());
+            } else {
+                log.warn("[Security_Auditor] canonical 战报发送被拒绝，reason={}",
+                        delivery == null ? "SECURITY_REPORT_DELIVERY_INVALID" : delivery.reasonCode());
+            }
         }
 
         // 广播安全警报
         EventBus.instance().broadcast("sys.security.vulnerability_found",
                 String.format("{\"agentId\":\"%s\",\"target\":\"%s\",\"critical\":%d,\"high\":%d,\"medium\":%d,\"low\":%d}",
                         agentId, targetAppUrl, critical, high, medium, low));
+    }
+
+    /**
+     * Publishes one report through the explicitly mounted canonical boundary.
+     * This is the only report-delivery method used by the audit workflow; it
+     * intentionally refuses the old free-text recipient path.
+     */
+    public SecurityAuditReportMessageSender.DeliveryResult publishReport(
+            String summary, Instant createdAt) {
+        if (developerAgentId == null || developerAgentId.isBlank()) {
+            return SecurityAuditReportMessageSender.DeliveryResult.rejected(
+                    "SECURITY_REPORT_TARGET_REQUIRED");
+        }
+        SecurityAuditReportContext context = canonicalReportContext;
+        if (context == null) {
+            return SecurityAuditReportMessageSender.DeliveryResult.rejected(
+                    "SECURITY_REPORT_CANONICAL_CONTEXT_REQUIRED");
+        }
+        if (!developerAgentId.equals(context.toAgentInstanceId().value())) {
+            return SecurityAuditReportMessageSender.DeliveryResult.rejected(
+                    "SECURITY_REPORT_TARGET_IDENTITY_MISMATCH");
+        }
+        SecurityAuditReportMessageSender sender = canonicalReportSender;
+        if (sender == null) {
+            return SecurityAuditReportMessageSender.DeliveryResult.rejected(
+                    "SECURITY_REPORT_CANONICAL_SENDER_NOT_MOUNTED");
+        }
+        try {
+            return sender.send(context.result(summary, createdAt));
+        } catch (RuntimeException failure) {
+            return SecurityAuditReportMessageSender.DeliveryResult.rejected(
+                    "SECURITY_REPORT_CANONICAL_DELIVERY_FAILED");
+        }
+    }
+
+    /** Mounts the canonical report sender; no default or global lookup exists. */
+    public synchronized void installCanonicalReportSender(
+            SecurityAuditReportMessageSender sender) {
+        this.canonicalReportSender = java.util.Objects.requireNonNull(sender,
+                "canonical security report sender must not be null");
+    }
+
+    /** Clears only the sender installed by the owning composition. */
+    public synchronized void clearCanonicalReportSender(
+            SecurityAuditReportMessageSender sender) {
+        if (this.canonicalReportSender == sender) this.canonicalReportSender = null;
+    }
+
+    /** Supplies the immutable Run/identity/delegation scope for report delivery. */
+    public void setCanonicalReportContext(SecurityAuditReportContext context) {
+        this.canonicalReportContext = java.util.Objects.requireNonNull(context,
+                "canonical security report context must not be null");
+    }
+
+    /** Clears the context when the owning Run composition is disposed. */
+    public void clearCanonicalReportContext(SecurityAuditReportContext context) {
+        if (this.canonicalReportContext == context) this.canonicalReportContext = null;
     }
 
     @Override

@@ -13,6 +13,10 @@ package com.ouisani.aios.core.remote;
  * <p>
  * <b>错误传播</b>：与 {@link RemoteExecutor} 一致 — 不抛异常（除非 config 非法），失败经
  * {@link RemoteResult#success()}{@code ==false} + {@link RemoteResult#errorMessage()} 返回。
+ * Legacy {@link #upload}/{@link #download} calls are retained for source
+ * compatibility but fail closed before any remote process is created;
+ * production callers must submit {@link GovernedScpTool} through the normal
+ * governed action boundary.
  *
  * @see ScpFileTransfer
  * @see RemoteExecutorConfig

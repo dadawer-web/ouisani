@@ -15,6 +15,7 @@ import com.ouisani.aios.core.audit.UnifiedAuditLog;
 import com.ouisani.aios.core.continuation.ContinuationManager;
 import com.ouisani.aios.core.action.ActionEnvelope;
 import com.ouisani.aios.core.action.ActionGate;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
 import com.ouisani.aios.core.llm.StreamCancellationHook;
 import com.ouisani.aios.core.permission.EscalationPolicy;
 import com.ouisani.aios.core.permission.PermissionChecker;
@@ -40,6 +41,7 @@ import java.util.*;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * 查询引擎 — AIOS 的核心推理循环，对标 Claude Code 的 query.ts。
@@ -58,7 +60,7 @@ public class QueryEngine {
     private static final Logger log = LoggerFactory.getLogger(QueryEngine.class);
     private static final Gson GSON = new Gson();
 
-    private static final int MAX_TOOL_ROUNDS = 60;
+    private static final int DEFAULT_MAX_TOOL_ROUNDS = configuredToolRounds();
 
     /**
      * 专用虚拟线程执行器 — 坚决弃用 ForkJoinPool.commonPool。
@@ -82,7 +84,12 @@ public class QueryEngine {
     private final String agentId;
     private final String workingDir;
     private final List<Tool<? extends ToolInput>> availableTools;
+    private final int maxToolRounds;
+    private final boolean includeGlobalTools;
     private final PermissionChecker permissionChecker;
+    private final GovernedToolExecutor governedToolExecutor;
+    private final QueryEngineEventListener eventListener;
+    private final Supplier<String> runIdSupplier;
 
     /**
      * 当前 agent 的租户 ID — 构造期从 {@link CallerContext}（InheritableThreadLocal）捕获。
@@ -103,6 +110,8 @@ public class QueryEngine {
             java.util.Collections.synchronizedList(new ArrayList<>());
     /** Per-invocation result status; parallel read tools must not race on it. */
     private final ThreadLocal<Boolean> lastToolSuccess = new ThreadLocal<>();
+    /** Result status exported by executeTool() to the calling query loop. */
+    private final ThreadLocal<Boolean> lastExecutionSucceeded = new ThreadLocal<>();
 
     // ── 三层历史压缩（借鉴 Agent Zero bulks/topics/current） ──
     private HistoryCompressor historyCompressor;
@@ -123,6 +132,7 @@ public class QueryEngine {
      * @param agentId   Agent ID
      * @param workingDir 工作目录
      */
+    @Deprecated
     public QueryEngine(ToolSdk sdk, String agentId, String workingDir) {
         this(sdk, agentId, workingDir, List.of());
     }
@@ -138,18 +148,109 @@ public class QueryEngine {
      * @param workingDir    工作目录
      * @param extraTools    用户空间扩展工具列表
      */
+    @Deprecated
     public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
                        List<Tool<? extends ToolInput>> extraTools) {
+        this(sdk, agentId, workingDir, extraTools, true, DEFAULT_MAX_TOOL_ROUNDS);
+    }
+
+    /**
+     * Creates an engine with an explicit tool surface and iteration budget.
+     * Workflow nodes use this to avoid injecting every globally registered tool.
+     */
+    /**
+     * Compatibility constructor. New code should inject the executor through
+     * the overload below and set {@code includeGlobalTools=false} for a fixed
+     * local tool surface.
+     */
+    @Deprecated
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools,
+                       boolean includeGlobalTools, int maxToolRounds) {
+        this(sdk, agentId, workingDir, tools, includeGlobalTools, maxToolRounds,
+                new GovernedToolExecutor(ActionGate.instance()));
+    }
+
+    /**
+     * Creates an engine with an immutable tool snapshot and an injected
+     * governed execution facade. The global registry is consulted only when
+     * explicitly requested for legacy compatibility, and only while taking
+     * this constructor-time snapshot.
+     */
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools,
+                       boolean includeGlobalTools, int maxToolRounds,
+                       GovernedToolExecutor governedToolExecutor) {
+        this(sdk, agentId, workingDir, tools, includeGlobalTools, maxToolRounds,
+                governedToolExecutor, QueryEngineEventListener.NOOP);
+    }
+
+    /**
+     * Explicit fixed-tool constructor with an optional adapter observation
+     * port.  The listener receives only structured lifecycle metadata and
+     * action digests; it cannot change policy or execute a tool.
+     */
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools,
+                       boolean includeGlobalTools, int maxToolRounds,
+                       GovernedToolExecutor governedToolExecutor,
+                       QueryEngineEventListener eventListener) {
+        this(sdk, agentId, workingDir, tools, includeGlobalTools, maxToolRounds,
+                governedToolExecutor, eventListener, () -> UUID.randomUUID().toString());
+    }
+
+    /** Explicit run-id source used by adapters that own the stable Run identity. */
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools,
+                       boolean includeGlobalTools, int maxToolRounds,
+                       GovernedToolExecutor governedToolExecutor,
+                       QueryEngineEventListener eventListener,
+                       Supplier<String> runIdSupplier) {
         this.sdk = sdk;
         this.agentId = agentId;
         this.workingDir = workingDir;
-        this.availableTools = new ArrayList<>(ToolRegistry.instance().all());
-        this.availableTools.addAll(extraTools);
+        List<Tool<? extends ToolInput>> selectedTools = new ArrayList<>();
+        if (includeGlobalTools) selectedTools.addAll(ToolRegistry.instance().all());
+        if (tools != null) selectedTools.addAll(tools);
+        this.availableTools = List.copyOf(selectedTools);
+        this.includeGlobalTools = includeGlobalTools;
+        this.maxToolRounds = Math.max(1, Math.min(60, maxToolRounds));
         this.permissionChecker = new PermissionChecker();
+        this.governedToolExecutor = Objects.requireNonNull(
+                governedToolExecutor, "governedToolExecutor");
+        this.eventListener = Objects.requireNonNull(eventListener, "eventListener");
+        this.runIdSupplier = Objects.requireNonNull(runIdSupplier, "runIdSupplier");
         this.historyCompressor = new HistoryCompressor(4000, this::generateSummary);
         // 构造期捕获继承的 tenantId（InheritableThreadLocal，子虚拟线程继承父值）。
         // 5 参 profile/mode 构造器委托本构造器，故 profile 应用在捕获之后——profile 与 tenantId 独立。
         this.tenantId = resolveInheritedTenantId();
+    }
+
+    /** New fixed-tool-set constructor; it never snapshots the global registry. */
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools,
+                       GovernedToolExecutor governedToolExecutor) {
+        this(sdk, agentId, workingDir, tools, false, DEFAULT_MAX_TOOL_ROUNDS,
+                governedToolExecutor);
+    }
+
+    /** New fixed-tool constructor with structured lifecycle observations. */
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools,
+                       GovernedToolExecutor governedToolExecutor,
+                       QueryEngineEventListener eventListener) {
+        this(sdk, agentId, workingDir, tools, false, DEFAULT_MAX_TOOL_ROUNDS,
+                governedToolExecutor, eventListener);
+    }
+
+    /** Fixed-tool constructor with adapter-owned stable Run identity. */
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools,
+                       GovernedToolExecutor governedToolExecutor,
+                       QueryEngineEventListener eventListener,
+                       Supplier<String> runIdSupplier) {
+        this(sdk, agentId, workingDir, tools, false, DEFAULT_MAX_TOOL_ROUNDS,
+                governedToolExecutor, eventListener, runIdSupplier);
     }
 
     /**
@@ -174,6 +275,7 @@ public class QueryEngine {
      *
      * @param mode 权限模式；null 表示不修改（沿用 DEFAULT）
      */
+    @Deprecated
     public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
                        List<Tool<? extends ToolInput>> extraTools, PermissionMode mode) {
         this(sdk, agentId, workingDir, extraTools);
@@ -191,10 +293,36 @@ public class QueryEngine {
      *
      * @param profile 权限画像；null/empty 为 no-op（零回归）
      */
+    @Deprecated
     public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
                        List<Tool<? extends ToolInput>> extraTools, PermissionProfile profile) {
         this(sdk, agentId, workingDir, extraTools);
         this.permissionChecker.applyProfile(profile);
+    }
+
+    @Deprecated
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools, PermissionProfile profile,
+                       boolean includeGlobalTools, int maxToolRounds) {
+        this(sdk, agentId, workingDir, tools, includeGlobalTools, maxToolRounds);
+        this.permissionChecker.applyProfile(profile);
+    }
+
+    /** Profile-aware constructor for new fixed-tool-set callers. */
+    public QueryEngine(ToolSdk sdk, String agentId, String workingDir,
+                       List<Tool<? extends ToolInput>> tools, PermissionProfile profile,
+                       boolean includeGlobalTools, int maxToolRounds,
+                       GovernedToolExecutor governedToolExecutor) {
+        this(sdk, agentId, workingDir, tools, includeGlobalTools, maxToolRounds,
+                governedToolExecutor);
+        this.permissionChecker.applyProfile(profile);
+    }
+
+    private static int configuredToolRounds() {
+        String value = System.getProperty("aios.workflow.maxToolRounds");
+        if (value == null || value.isBlank()) value = System.getenv("AIOS_WORKFLOW_MAX_TOOL_ROUNDS");
+        try { return Math.max(1, Math.min(60, Integer.parseInt(value))); }
+        catch (Exception ignored) { return 12; }
     }
 
     /** package-private 访问器 —— 供同包测试验证画像注入后的权限决策。 */
@@ -246,6 +374,9 @@ public class QueryEngine {
      */
     public void requestInterrupt() {
         interruptRequested = true;
+        if (currentRunId != null) {
+            notifyEvent(QueryEngineEventListener.QueryEngineEvent.cancelled(currentRunId));
+        }
         ContinuationManager.instance().captureInterruption(currentRunId, "user_interrupt");
         StreamCancellationHook hook = streamHook;
         if (hook != null) {
@@ -374,9 +505,12 @@ public class QueryEngine {
      */
     private String doQuery(String userMessage, String systemContext, TraceSpan taskSpan) {
         // ── 标准化事件协议：RUN_STARTED ──
-        currentRunId = UUID.randomUUID().toString();
+        currentRunId = Objects.requireNonNull(runIdSupplier.get(), "runIdSupplier returned null");
+        if (currentRunId.isBlank()) throw new IllegalStateException("runIdSupplier returned blank");
         currentTurnToolObservations = java.util.Collections.synchronizedList(new ArrayList<>());
         AiosEventSchema.emit(AiosEventSchema.runStarted(agentId, currentRunId, userMessage));
+        notifyEvent(QueryEngineEventListener.QueryEngineEvent.started(
+                currentRunId, userMessage == null ? 0 : userMessage.length()));
         MemoryLifecycleRuntime.turnStarted(
                 tenantId, currentWorkflowId(), currentSessionId(), agentId,
                 currentRunId, userMessage);
@@ -401,8 +535,9 @@ public class QueryEngine {
         log.info("[QueryEngine] 正在启动查询循环，agent={}，消息长度={}", agentId, userMessage.length());
 
         // ── DynamicToolBridge: 根据用户消息自动挂载相关工具 ──
-        List<ToolDefinition> autoMounted = DynamicToolBridge.getInstance()
-                .autoMountByQuery(agentId, userMessage);
+        List<ToolDefinition> autoMounted = includeGlobalTools
+                ? DynamicToolBridge.getInstance().autoMountByQuery(agentId, userMessage)
+                : List.of();
         if (!autoMounted.isEmpty()) {
             log.info("[QueryEngine] DynamicToolBridge 自动挂载了 {} 个工具，agent='{}': {}",
                     autoMounted.size(), agentId,
@@ -427,7 +562,7 @@ public class QueryEngine {
         // 构建完整 prompt（包含工具描述）— 通过历史压缩器管理
         String fullPrompt = systemPrompt + "\n\n" + historyCompressor.buildHistoryText();
 
-        // Agent Loop — 最多 MAX_TOOL_ROUNDS 轮
+        // Agent Loop — 有界工具轮次
         int consecutiveErrors = 0;
         final int MAX_CONSECUTIVE_ERRORS = 3;
         // 【动刀4】参数级错误熔断器 — 防止 LLM 陷入语法错误死循环
@@ -436,7 +571,7 @@ public class QueryEngine {
         String lastLlmResponse = null;
         int reviewFixCycles = 0; // ReviewGate soft/hard 修复轮次计数
 
-        for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        for (int round = 0; round < maxToolRounds; round++) {
             currentToolRound = round + 1;
             // ── 中断检查点：每轮开始时检查用户是否按了 Stop ──
             if (interruptRequested) {
@@ -444,7 +579,7 @@ public class QueryEngine {
                 log.info("[QueryEngine] 用户中断请求 — 在第 {} 轮开始时退出", round + 1);
                 return fireOnReplyBestEffort("查询已被用户中断。");
             }
-            log.info("[QueryEngine] 第 {}/{} 轮", round + 1, MAX_TOOL_ROUNDS);
+            log.info("[QueryEngine] 第 {}/{} 轮", round + 1, maxToolRounds);
 
             // ── Tracing Span：TURN 级，覆盖单轮 LLM+工具循环 ──
             TraceSpan turnSpan = TracingManager.instance().startSpan(
@@ -456,6 +591,7 @@ public class QueryEngine {
                 // ── 标准化事件协议：STEP_STARTED ──
                 int stepNum = round + 1;
                 AiosEventSchema.emit(AiosEventSchema.stepStarted(agentId, currentRunId, stepNum));
+                notifyEvent(QueryEngineEventListener.QueryEngineEvent.progress(currentRunId, stepNum));
 
             // ── InputGuardrail: 并行启动输入护栏检查（不阻塞 LLM 调用） ──
             // 护栏与 LLM 调用同时运行；护栏触发则取消/丢弃模型响应，节省 Token
@@ -507,6 +643,8 @@ public class QueryEngine {
                     streamHook = null;
                 }
                 llmResponse = mcResult.response();
+                sdk.lastLlmUsage().ifPresent(usage -> notifyEvent(
+                        QueryEngineEventListener.QueryEngineEvent.usage(currentRunId, usage)));
 
                 AiosEventSchema.emit(AiosEventSchema.textMessageEnd(agentId, currentRunId, stepNum,
                         streamingResponse.toString()));
@@ -533,6 +671,13 @@ public class QueryEngine {
                     genSpan.setStatus(TraceSpan.Status.OK);
                 }
             } catch (Exception e) {
+                com.ouisani.aios.core.llm.LlmRateLimitException limited =
+                        com.ouisani.aios.core.llm.LlmRateLimitException.find(e);
+                if (limited != null) {
+                    log.warn("[QueryEngine] LLM 429 熔断已打开，节点立即暂停（剩余 {}ms）",
+                            limited.retryAfterMillis());
+                    throw limited;
+                }
                 if (genSpan != null) {
                     genSpan.setAttribute("error", e.getMessage());
                     genSpan.setStatus(TraceSpan.Status.ERROR);
@@ -650,13 +795,32 @@ public class QueryEngine {
                 System.out.printf("[QueryEngine] ├─ 工具调用: %s%n", tc.toolName);
 
                 String result;
+                boolean toolSucceeded = false;
                 try {
                     // ── 标准化事件协议：TOOL_CALL_STARTED ──
                     AiosEventSchema.emit(AiosEventSchema.toolCallStarted(agentId, currentRunId, round + 1, tc.toolName, tc.paramsJson));
                     result = executeTool(tc);
-                    consecutiveErrors = 0;
-                    syntaxErrorCount = 0; // 成功执行，重置语法错误计数
-                    DynamicToolBridge.getInstance().markToolUsed(tc.toolName);
+                    toolSucceeded = consumeLastExecutionSucceeded();
+                    if (toolSucceeded) {
+                        consecutiveErrors = 0;
+                        syntaxErrorCount = 0; // 成功执行，重置语法错误计数
+                        DynamicToolBridge.getInstance().markToolUsed(tc.toolName);
+                    } else {
+                        consecutiveErrors++;
+                        if (isParameterErrorMessage(result)) {
+                            syntaxErrorCount++;
+                            log.warn("[QueryEngine] 参数级错误 ({}/{}), 工具: {}, 错误: {}",
+                                    syntaxErrorCount, MAX_SYNTAX_ERRORS, tc.toolName, result);
+                            if (syntaxErrorCount > MAX_SYNTAX_ERRORS) {
+                                log.error("[QueryEngine] 参数级错误熔断器触发 — LLM 陷入语法错误死循环，终止执行！");
+                                return "查询已中止：LLM 连续 " + syntaxErrorCount
+                                        + " 次参数级错误（如缺少必填参数），已触发熔断器终止执行。最后错误: " + result;
+                            }
+                        }
+                        if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                            return "查询已中止，连续 " + consecutiveErrors + " 次工具执行失败。最后错误: " + result;
+                        }
+                    }
                 } catch (Exception e) {
                     consecutiveErrors++;
                     result = "工具 '" + tc.toolName + "' 执行期间系统错误: " + e.getMessage();
@@ -691,7 +855,8 @@ public class QueryEngine {
                 toolResults.append(compactedResult).append("\n");
                 toolResults.append("</tool_result>\n\n");
                 // ── 标准化事件协议：TOOL_CALL_COMPLETED ──
-                AiosEventSchema.emit(AiosEventSchema.toolCallCompleted(agentId, currentRunId, round + 1, tc.toolName, result, true));
+                AiosEventSchema.emit(AiosEventSchema.toolCallCompleted(agentId, currentRunId, round + 1, tc.toolName, result,
+                        toolSucceeded));
             } else {
                 // 多工具调用 — 风险驱动分流（借鉴 OpenWorker engine.py:480-504）
                 // read-only 工具（file_read/grep/glob）→ 并发执行
@@ -709,8 +874,27 @@ public class QueryEngine {
                         log.info("[QueryEngine] 串行执行工具: {}（risk=write/exec）", tc.toolName);
                         try {
                             String result = executeTool(tc);
-                            DynamicToolBridge.getInstance().markToolUsed(tc.toolName);
-                            consecutiveErrors = 0;
+                            boolean toolSucceeded = consumeLastExecutionSucceeded();
+                            if (toolSucceeded) {
+                                DynamicToolBridge.getInstance().markToolUsed(tc.toolName);
+                                consecutiveErrors = 0;
+                                syntaxErrorCount = 0;
+                            } else {
+                                consecutiveErrors++;
+                                if (isParameterErrorMessage(result)) {
+                                    syntaxErrorCount++;
+                                    log.warn("[QueryEngine] 参数级错误 ({}/{}), 工具: {}, 错误: {}",
+                                            syntaxErrorCount, MAX_SYNTAX_ERRORS, tc.toolName, result);
+                                    if (syntaxErrorCount > MAX_SYNTAX_ERRORS) {
+                                        return "查询已中止：LLM 连续 " + syntaxErrorCount
+                                                + " 次参数级错误（如缺少必填参数），已触发熔断器终止执行。最后错误: " + result;
+                                    }
+                                }
+                                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                                    return "查询已中止，连续 " + consecutiveErrors
+                                            + " 次工具执行失败。最后错误: " + result;
+                                }
+                            }
                             toolResults.append("<tool_result name=\"").append(tc.toolName).append("\">\n");
                             toolResults.append(compactToolOutput(tc.toolName, result)).append("\n");
                             toolResults.append("</tool_result>\n\n");
@@ -735,10 +919,13 @@ public class QueryEngine {
                             CompletableFuture<ToolResult> future = CompletableFuture.supplyAsync(() -> {
                                 try {
                                     String result = executeTool(tc);
-                                    DynamicToolBridge.getInstance().markToolUsed(tc.toolName);
-                                    return new ToolResult(tc.toolName, result, null);
+                                    boolean toolSucceeded = consumeLastExecutionSucceeded();
+                                    if (toolSucceeded) {
+                                        DynamicToolBridge.getInstance().markToolUsed(tc.toolName);
+                                    }
+                                    return new ToolResult(tc.toolName, result, null, toolSucceeded);
                                 } catch (Exception e) {
-                                    return new ToolResult(tc.toolName, null, e);
+                                    return new ToolResult(tc.toolName, null, e, false);
                                 }
                             }, VTHREAD_EXECUTOR);
                             futures.add(future);
@@ -759,20 +946,31 @@ public class QueryEngine {
                             ToolCall tc = batch.get(j);
                             ToolResult tr;
                             try {
-                                tr = futures.get(j).getNow(new ToolResult(tc.toolName, "Timed out", null));
+                                tr = futures.get(j).getNow(new ToolResult(tc.toolName, "Timed out", null, false));
                             } catch (Exception e) {
-                                tr = new ToolResult(tc.toolName, null, e);
+                                tr = new ToolResult(tc.toolName, null, e, false);
                             }
 
-                            if (tr.error != null) {
+                            if (tr.error != null || !tr.success) {
                                 consecutiveErrors++;
-                                String errMsg = "工具 '" + tr.toolName + "' 执行期间系统错误: " + tr.error.getMessage();
+                                String errMsg = tr.error != null
+                                        ? "工具 '" + tr.toolName + "' 执行期间系统错误: " + tr.error.getMessage()
+                                        : (tr.result == null ? "工具 '" + tr.toolName + "' 执行失败" : tr.result);
                                 toolResults.append("<tool_result name=\"").append(tr.toolName).append("\">\n");
                                 toolResults.append(errMsg).append("\n");
                                 toolResults.append("</tool_result>\n\n");
+                                if (isParameterErrorMessage(errMsg)) {
+                                    syntaxErrorCount++;
+                                    log.warn("[QueryEngine] 参数级错误 ({}/{}), 工具: {}, 错误: {}",
+                                            syntaxErrorCount, MAX_SYNTAX_ERRORS, tr.toolName, errMsg);
+                                    if (syntaxErrorCount > MAX_SYNTAX_ERRORS) {
+                                        return "查询已中止：LLM 连续 " + syntaxErrorCount
+                                                + " 次参数级错误（如缺少必填参数），已触发熔断器终止执行。最后错误: " + errMsg;
+                                    }
+                                }
                                 if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
                                     log.error("[QueryEngine] {} 次连续错误 — 中止查询循环", consecutiveErrors);
-                                    return "查询已中止，连续 " + consecutiveErrors + " 次系统错误。";
+                                    return "查询已中止，连续 " + consecutiveErrors + " 次工具执行失败。";
                                 }
                             } else {
                                 consecutiveErrors = 0;
@@ -825,8 +1023,8 @@ public class QueryEngine {
             }
         }
 
-        log.warn("[QueryEngine] 已达到最大工具轮次 ({})", MAX_TOOL_ROUNDS);
-        String maxAnswer = "查询已达到最大工具执行轮次 (" + MAX_TOOL_ROUNDS + ")。";
+        log.warn("[QueryEngine] 已达到最大工具轮次 ({})", maxToolRounds);
+        String maxAnswer = "查询已达到最大工具执行轮次 (" + maxToolRounds + ")。";
         // ── ReviewGate: max-rounds 出口（canReenter=false → 永不 REENTER，降级 annotate/拒绝）──
         ReviewGate.ReviewGateResult rgResult;
         try {
@@ -935,23 +1133,25 @@ public class QueryEngine {
         // 工具列表
         for (Tool<? extends ToolInput> tool : availableTools) {
             sb.append("### ").append(tool.name()).append("\n");
-            sb.append(tool.description()).append("\n");
-            sb.append("Input: ").append(tool.inputSchema()).append("\n");
+            sb.append(compactDescription(tool.description(), 600)).append("\n");
+            sb.append("Input: ").append(compactDescription(tool.inputSchema(), 1_000)).append("\n");
             String p = tool.prompt();
-            if (p != null && !p.isBlank()) {
-                sb.append("Notes: ").append(p).append("\n");
+            if (includeGlobalTools && p != null && !p.isBlank()) {
+                sb.append("Notes: ").append(compactDescription(p, 1_000)).append("\n");
             }
             sb.append("\n");
         }
 
         // ── DynamicToolBridge: 注入动态挂载的工具 Schema ──
-        String dynamicToolsDesc = DynamicToolBridge.getInstance().getMountedToolsDescription(agentId);
+        String dynamicToolsDesc = includeGlobalTools
+                ? DynamicToolBridge.getInstance().getMountedToolsDescription(agentId) : "";
         if (dynamicToolsDesc != null && !dynamicToolsDesc.isBlank()) {
             sb.append(dynamicToolsDesc).append("\n");
         }
 
         // ── SkillLoader: 注入已激活技能的行为准则 ──
-        String activeSkillsPrompt = com.ouisani.aios.core.skill.SkillLoader.formatActiveSkillsAsPrompt();
+        String activeSkillsPrompt = includeGlobalTools
+                ? com.ouisani.aios.core.skill.SkillLoader.formatActiveSkillsAsPrompt() : "";
         if (activeSkillsPrompt != null && !activeSkillsPrompt.isBlank()) {
             sb.append(activeSkillsPrompt).append("\n");
         }
@@ -972,6 +1172,12 @@ public class QueryEngine {
         sb.append(workingDir != null ? workingDir : System.getProperty("user.dir")).append("\n");
 
         return sb.toString();
+    }
+
+    private static String compactDescription(String value, int maxChars) {
+        if (value == null) return "";
+        String compact = value.replaceAll("\\s+", " ").trim();
+        return compact.length() <= maxChars ? compact : compact.substring(0, maxChars) + "...";
     }
 
     /**
@@ -1037,10 +1243,8 @@ public class QueryEngine {
     private Set<String> registeredToolNames;
 
     /**
-     * 执行单个工具调用（含权限检查）。
-     * <p>
-     * 查找顺序：先从当前引擎的 availableTools（含扩展工具）查找，
-     * 再回退到全局 ToolRegistry 查找。
+     * 执行单个工具调用（含权限检查）。工具只能来自本引擎构造期冻结的
+     * availableTools；执行阶段不再访问全局 ToolRegistry。
      */
     /**
      * Tool execution wrapper.  Keeping this outside the ActionGate-heavy
@@ -1049,23 +1253,21 @@ public class QueryEngine {
      */
     @SuppressWarnings("unchecked")
     private String executeTool(ToolCall tc) {
+        lastExecutionSucceeded.remove();
         String result;
         lastToolSuccess.remove();
         try {
             result = executeToolInternal(tc);
         } catch (Exception e) {
             result = "工具执行错误: " + e.getMessage();
+            lastToolSuccess.set(false);
         }
         boolean readOnly = false;
         String target = "";
         String actionType = "execute";
         String digest = "";
         try {
-            Optional<Tool<ToolInput>> opt = availableTools.stream()
-                    .filter(t -> t.name().equals(tc.toolName))
-                    .map(t -> (Tool<ToolInput>) t)
-                    .findFirst();
-            if (opt.isEmpty()) opt = ToolRegistry.instance().get(tc.toolName);
+            Optional<Tool<ToolInput>> opt = findAvailableTool(tc.toolName);
             if (opt.isPresent()) {
                 Tool<ToolInput> tool = opt.get();
                 readOnly = isReadOnlyAction(tool);
@@ -1077,7 +1279,8 @@ public class QueryEngine {
                     digest = ActionEnvelope.forTool(tenantId, currentRunId, currentRunId,
                             TraceContext.getCurrentTraceId(), agentId,
                             token == null ? null : token.parentAgentId(),
-                            token == null ? null : token.tokenId(), null, 0,
+                            token == null ? null : token.tokenId(), null,
+                            Math.max(0, currentToolRound),
                             tc.toolName, actionType, target, input.toJson()).actionDigest();
                 } catch (Exception ignored) { }
             }
@@ -1085,10 +1288,46 @@ public class QueryEngine {
         Boolean status = lastToolSuccess.get();
         boolean success = status != null && status;
         lastToolSuccess.remove();
+        // 保留一次性状态给 query loop；调用方消费后会清理 ThreadLocal。
+        lastExecutionSucceeded.set(success);
         currentTurnToolObservations.add(new ToolObservation(tc.toolName, result));
         ContinuationManager.instance().recordToolResult(currentRunId, tc.toolName, tc.paramsJson,
                 target, actionType, digest, result, success, readOnly, currentToolRound);
         return result;
+    }
+
+    /** Resolve only the immutable ToolSet captured by this engine. */
+    @SuppressWarnings("unchecked")
+    private Optional<Tool<ToolInput>> findAvailableTool(String toolName) {
+        if (toolName == null || toolName.isBlank()) return Optional.empty();
+        return availableTools.stream()
+                .filter(tool -> tool != null && toolName.equals(tool.name()))
+                .map(tool -> (Tool<ToolInput>) tool)
+                .findFirst();
+    }
+
+    /** Consume the one-shot status published by {@link #executeTool(ToolCall)}. */
+    private boolean consumeLastExecutionSucceeded() {
+        Boolean value = lastExecutionSucceeded.get();
+        lastExecutionSucceeded.remove();
+        return Boolean.TRUE.equals(value);
+    }
+
+    /**
+     * Parameter/format failures are safe to feed back to the model, but they
+     * must count towards the syntax breaker even though executeTool converts
+     * tool exceptions into a normal result string.
+     */
+    private static boolean isParameterErrorMessage(String message) {
+        if (message == null) return false;
+        String lower = message.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("path required")
+                || lower.contains("path is null")
+                || lower.contains("empty command")
+                || lower.contains("invalid tool call format")
+                || lower.contains("missing")
+                || lower.contains("required")
+                || lower.contains("invalid");
     }
 
     @SuppressWarnings("unchecked")
@@ -1102,20 +1341,10 @@ public class QueryEngine {
             toolSpan.setAttribute("success", true);
         }
         try {
-        // 优先从 availableTools 查找（包含用户空间扩展工具）
-        Optional<Tool<ToolInput>> opt = availableTools.stream()
-                .filter(t -> t.name().equals(tc.toolName))
-                .map(t -> (Tool<ToolInput>) t)
-                .findFirst();
-
-        // 回退到全局 ToolRegistry
-        if (opt.isEmpty()) {
-            opt = ToolRegistry.instance().get(tc.toolName);
-        }
-
-        if (opt.isEmpty()) {
-            String msg = "未知工具: " + tc.toolName + "。可用工具: "
-                    + availableTools.stream().map(Tool::name).reduce((a, b) -> a + ", " + b).orElse("无");
+        // 只从构造期冻结的本地 ToolSet 查找；执行阶段没有全局 Registry 回退。
+        ToolResolution resolution = resolveToolForExecution(tc.toolName);
+        if (!resolution.found()) {
+            String msg = resolution.message();
             log.warn("[QueryEngine] {}", msg);
             if (toolSpan != null) {
                 toolSpan.setAttribute("success", false);
@@ -1125,12 +1354,7 @@ public class QueryEngine {
             return msg;
         }
 
-        Tool<ToolInput> tool = opt.get();
-        String delegationDenial = DelegationGuard.checkToolAllowed(tc.toolName());
-        if (delegationDenial != null) {
-            log.warn("[QueryEngine] delegation token denied tool '{}': {}", tc.toolName(), delegationDenial);
-            return "权限被委托令牌拒绝: " + delegationDenial;
-        }
+        Tool<ToolInput> tool = resolution.tool();
         // 构造 ToolContext 携带继承的 tenantId（Gap B）— 使 PermissionChecker.checkTenantOwnership
         // 对子 agent 也生效。backend=null 保持懒加载（LocalBackend.instance()）。
         ToolContext context = new ToolContext(agentId, sdk, workingDir, null, this.tenantId);
@@ -1145,7 +1369,7 @@ public class QueryEngine {
         try {
             ToolInput input = parseInput(tc.paramsJson(), tool);
 
-            // ── 统一 Action Gate：身份绑定 → 权限/审批 → digest 边界 ──
+            // ── 统一受治理执行边界：身份/委托 → ToolSet → Gate/审批 → digest → leaf ──
             String target = PermissionChecker.extractTarget(input);
             ActionEnvelope action = ActionEnvelope.forTool(
                     tenantId,
@@ -1156,34 +1380,42 @@ public class QueryEngine {
                     DelegationGuard.currentToken() == null ? null : DelegationGuard.currentToken().parentAgentId(),
                     DelegationGuard.currentToken() == null ? null : DelegationGuard.currentToken().tokenId(),
                     null,
-                    0,
+                    Math.max(0, currentToolRound),
                     tc.toolName,
                     isReadOnlyAction(tool) ? "read" : "execute",
                     target,
                     input.toJson());
-            ActionGate.GateResult gate = ActionGate.instance().authorize(
-                    action, tool, input, context, permissionChecker);
-            if (gate.denied()) {
-                log.warn("[QueryEngine] Action Gate 拒绝工具 '{}': {}", tc.toolName, gate.reason());
-                return "权限被拒绝: " + gate.reason();
-            }
-            if (!ActionGate.instance().validateDigest(action, input.toJson())) {
-                return "权限被拒绝: action_digest_invalid";
+            if (currentRunId != null) {
+                notifyEvent(QueryEngineEventListener.QueryEngineEvent.actionRequested(
+                        currentRunId, tc.toolName, action.actionDigest(), isReadOnlyAction(tool)));
             }
 
             // ── on_acting 洋葱中间件（核心边界修复）──
-            // LEAF = tool.call（纯 I/O）。PRE/POST_TOOL_USE 经 HookManagerBridgeMiddleware
+            // LEAF 由 GovernedToolExecutor 持有。PRE/POST_TOOL_USE 经 HookManagerBridgeMiddleware
             // 移入洋葱内；UpstreamMetaMiddleware 在内层记录 tool.query.<name> 元数据。
             // 权限检查（上方）+ ToolGuardrail + Handoff + telemetry（下方）全留洋葱外。
             // 这使得 next_handler 能安全 offload 到后台任务——它永远不会自行 mutate agent context
             // （修复 AgentTool.runInBackground=true 回退 GLOBAL_DEFAULT_SCOPE 的根因）。
-            long startTime = System.currentTimeMillis();
-            ToolOutput output = MiddlewareRegistry.instance().fireOnActing(
-                    new Middleware.ActingContext(agentId, tc.toolName, input, context, Map.of()),
-                    () -> tool.call(input, context)   // LEAF — 异常向上传播（D7 LEAF 不 catch）
+            GovernedToolExecutor.ExecutionResult execution = governedToolExecutor.execute(
+                    action, tool, input, context, permissionChecker,
+                    leaf -> MiddlewareRegistry.instance().fireOnActing(
+                            new Middleware.ActingContext(agentId, tc.toolName, input, context, Map.of()),
+                            leaf::invoke)
             );
-            long duration = System.currentTimeMillis() - startTime;
-            ActionGate.instance().recordExecution(action, output, duration);
+            if (!execution.executed()) {
+                String reason = execution.errorCode() == null
+                        ? "action_gate_denied" : execution.errorCode();
+                if (currentRunId != null) {
+                    notifyEvent(QueryEngineEventListener.QueryEngineEvent.result(
+                            currentRunId, tc.toolName, action.actionDigest(), false));
+                }
+                log.warn("[QueryEngine] governed execution denied tool={} reason={}",
+                        tc.toolName, reason);
+                return "权限被拒绝: " + reason;
+            }
+
+            ToolOutput output = execution.output();
+            long duration = execution.durationMs();
 
             // ── 遥测记录（洋葱外）── duration 含洋葱全程（PRE/POST hook + leaf），与原语义一致
             TelemetryService.instance().recordToolUsage(tc.toolName, duration);
@@ -1215,8 +1447,16 @@ public class QueryEngine {
             recordWriteForConvergence(tc.toolName, input);
 
             lastToolSuccess.set(output.success());
+            if (currentRunId != null) {
+                notifyEvent(QueryEngineEventListener.QueryEngineEvent.result(
+                        currentRunId, tc.toolName, action.actionDigest(), output.success()));
+            }
             return outputText;
         } catch (Exception e) {
+            if (currentRunId != null) {
+                notifyEvent(QueryEngineEventListener.QueryEngineEvent.error(
+                        currentRunId, "tool_execution_failed"));
+            }
             if (toolSpan != null) {
                 toolSpan.setAttribute("success", false);
                 toolSpan.setAttribute("error", e.getMessage());
@@ -1249,9 +1489,18 @@ public class QueryEngine {
      */
     /** package-private — 供同包测试验证风险分流 */
     boolean isParallelSafe(String toolName) {
-        return ToolRegistry.instance().get(toolName)
+        return findAvailableTool(toolName)
                 .map(Tool::readOnly)
                 .orElse(false);
+    }
+
+    /** Package-private structured lookup result for the fixed ToolSet boundary. */
+    ToolResolution resolveToolForExecution(String toolName) {
+        Optional<Tool<ToolInput>> tool = findAvailableTool(toolName);
+        if (tool.isPresent()) return new ToolResolution(tool.get(), null, null);
+        String message = "未知工具: " + toolName + "。可用工具: "
+                + availableTools.stream().map(Tool::name).reduce((a, b) -> a + ", " + b).orElse("无");
+        return new ToolResolution(null, "tool_not_in_fixed_tool_set", message);
     }
 
     /**
@@ -1265,6 +1514,17 @@ public class QueryEngine {
             case "file_read", "grep", "glob", "web_fetch", "web_search", "memory_read" -> true;
             default -> false;
         };
+    }
+
+    /** Best-effort adapter observation; listener failures never change QueryEngine behavior. */
+    private void notifyEvent(QueryEngineEventListener.QueryEngineEvent event) {
+        if (event == null) return;
+        try {
+            eventListener.onEvent(event);
+        } catch (RuntimeException failure) {
+            log.debug("[QueryEngine] event listener failed: {}",
+                    failure.getClass().getSimpleName());
+        }
     }
 
     /**
@@ -1562,10 +1822,15 @@ public class QueryEngine {
      */
     record ToolCall(String toolName, String paramsJson) {}
 
+    /** Fixed ToolSet lookup outcome; missing tools are never resolved globally. */
+    record ToolResolution(Tool<ToolInput> tool, String errorCode, String message) {
+        boolean found() { return tool != null && errorCode == null; }
+    }
+
     /**
      * 并行工具执行结果记录。
      */
-    private record ToolResult(String toolName, String result, Exception error) {}
+    private record ToolResult(String toolName, String result, Exception error, boolean success) {}
 
     /**
      * 上下文瘦身：防止工具输出过长导致 Prompt 膨胀 → API 超时。

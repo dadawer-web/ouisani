@@ -1,5 +1,7 @@
 package com.ouisani.aios.core.tool;
 
+import com.ouisani.aios.core.config.DefaultProductProfile;
+import com.ouisani.aios.core.config.RuntimeProfile;
 import com.ouisani.aios.core.security.GuardrailEngine;
 import com.ouisani.aios.core.security.builtin.CodeSyntaxGuardrail;
 import com.ouisani.aios.core.security.builtin.PromptInjectionGuardrail;
@@ -25,6 +27,13 @@ import java.util.concurrent.ConcurrentHashMap;
 public class ToolRegistry {
 
     private static final Logger log = LoggerFactory.getLogger(ToolRegistry.class);
+
+    private static final Set<String> BUILTIN_TOOL_NAMES = Set.of(
+            "bash", "file_read", "file_edit", "file_write", "grep", "glob",
+            "web_fetch", "agent", "provenance_query", "send_message", "lsp",
+            "config", "mcp", "structured_extract", "deterministic_extract",
+            "web_scrape", "html_to_markdown", "content_pipeline", "human_response",
+            "frontend", "handoff");
 
     private static final ToolRegistry INSTANCE = new ToolRegistry();
 
@@ -98,6 +107,20 @@ public class ToolRegistry {
     }
 
     /**
+     * Remove a compatibility projection only if it is still the exact
+     * instance that was installed by the caller.  This prevents a stale MCP
+     * projection from deleting a newer tool with the same public name.
+     */
+    public boolean unregisterIfSame(String name, Tool<? extends ToolInput> expected) {
+        if (name == null || expected == null) return false;
+        boolean removed = tools.remove(name, expected);
+        if (removed) {
+            log.info("[ToolRegistry] 工具已注销: {}", name);
+        }
+        return removed;
+    }
+
+    /**
      * 生成工具列表的 JSON 描述，供 LLM 理解可用的工具集。
      * 格式兼容 OpenAI function calling schema。
      * <p>
@@ -147,35 +170,54 @@ public class ToolRegistry {
      * 注册所有内置工具 — 在内核启动时调用。
      */
     public static void registerBuiltinTools() {
+        registerBuiltinTools(RuntimeProfile.LOCAL);
+    }
+
+    /**
+     * Register only the tools assembled by the selected runtime profile.
+     * Local/test/team deliberately exclude ungoverned research and external
+     * integrations; experimental is an explicit opt-in legacy surface.
+     */
+    public static void registerBuiltinTools(RuntimeProfile profile) {
         var reg = instance();
+        Set<String> enabled = DefaultProductProfile.toolsFor(profile);
+        // A profile switch in an embedded process must not leave tools from a
+        // previous experimental assembly reachable through the legacy global
+        // registry.  Remove only known builtins; dynamic integrations remain
+        // owned by their explicit adapter lifecycle.
+        for (String builtin : BUILTIN_TOOL_NAMES) {
+            if (!enabled.contains(builtin)) {
+                reg.unregister(builtin);
+            }
+        }
         // ── 内核级系统调用（全局注册） ──
-        reg.register(new BashTool());
-        reg.register(new FileReadTool());
-        reg.register(new FileEditTool());
-        reg.register(new FileWriteTool());
-        reg.register(new GrepTool());
-        reg.register(new GlobTool());
-        reg.register(new WebFetchTool());
-        reg.register(new AgentTool());
+        registerIfEnabled(reg, enabled, "bash", BashTool::new);
+        registerIfEnabled(reg, enabled, "file_read", FileReadTool::new);
+        registerIfEnabled(reg, enabled, "file_edit", FileEditTool::new);
+        registerIfEnabled(reg, enabled, "file_write", FileWriteTool::new);
+        registerIfEnabled(reg, enabled, "grep", GrepTool::new);
+        registerIfEnabled(reg, enabled, "glob", GlobTool::new);
+        registerIfEnabled(reg, enabled, "web_fetch", WebFetchTool::new);
+        registerIfEnabled(reg, enabled, "agent", AgentTool::new);
         // ── Provenance DAG 查询（Phase 6：reviewer 走 DAG 找 claim 来源，只读） ──
-        reg.register(new ProvenanceQueryTool());
+        registerIfEnabled(reg, enabled, "provenance_query", ProvenanceQueryTool::new);
         // AskUserQuestionTool 已删除 — 阻塞式人类 I/O 违反异步 IPC 原则
         // 智能体如需与人类交互，必须通过 SendMessageTool 发送 type:user_prompt 到 EventBus UI 频道
-        reg.register(new SendMessageTool());
-        reg.register(new LspTool());
-        reg.register(new ConfigTool());
-        reg.register(new McpTool());
-        reg.register(new StructuredExtractTool());
-        reg.register(new DeterministicExtractTool());
-        reg.register(new WebScrapeTool());
-        reg.register(new HtmlToMarkdownTool());
-        reg.register(new ContentPipelineTool());
+        registerIfEnabled(reg, enabled, "send_message", SendMessageTool::new);
+        registerIfEnabled(reg, enabled, "lsp", LspTool::new);
+        registerIfEnabled(reg, enabled, "config", ConfigTool::new);
+        registerIfEnabled(reg, enabled, "mcp", McpTool::new);
+        registerIfEnabled(reg, enabled, "structured_extract", StructuredExtractTool::new);
+        registerIfEnabled(reg, enabled, "deterministic_extract", DeterministicExtractTool::new);
+        registerIfEnabled(reg, enabled, "web_scrape", WebScrapeTool::new);
+        registerIfEnabled(reg, enabled, "html_to_markdown", HtmlToMarkdownTool::new);
+        registerIfEnabled(reg, enabled, "content_pipeline", ContentPipelineTool::new);
         // ── Human-in-the-Loop + Frontend Tool（借鉴 CopilotKit） ──
-        reg.register(new HumanResponseTool());
-        reg.register(new FrontendTool());
+        registerIfEnabled(reg, enabled, "human_response", HumanResponseTool::new);
+        registerIfEnabled(reg, enabled, "frontend", FrontendTool::new);
         // ── Handoff 工具（LLM 驱动的 Agent 切换，参考 OpenAI Agents Python Handoff） ──
         // 与 DAG 拓扑互补：DAG 用于确定性流水线，Handoff 用于不确定性探索性任务
-        reg.register(new HandoffTool());
+        registerIfEnabled(reg, enabled, "handoff", HandoffTool::new);
         // WebSearchTool 已有独立实现 (com.ouisani.aios.core.plugin.WebSearchTool)
         // ── 以下工具已迁移至用户空间 (omnifactory.tools)，内核不再全局注册 ──
         // TodoWriteTool, NotebookEditTool, PlanModeTool, TaskTool, SkillTool
@@ -196,5 +238,16 @@ public class ToolRegistry {
         System.out.println("[Kernel] 高级认知工具已迁移至 OmniMother 用户空间。");
         System.out.println("[Syscall] 阻塞性人机交互工具已移除。异步 EventBus 模式已强制执行。");
         System.out.println("[ToolRegistry] " + reg.tools.size() + " 个内核内置工具已注册");
+    }
+
+    /** Pure manifest query used by architecture tests without mutating the global registry. */
+    public static Set<String> builtinToolNames(RuntimeProfile profile) {
+        return DefaultProductProfile.copyOfTools(profile);
+    }
+
+    private static <I extends ToolInput> void registerIfEnabled(
+            ToolRegistry registry, Set<String> enabled, String name,
+            java.util.function.Supplier<Tool<I>> factory) {
+        if (enabled.contains(name)) registry.register(factory.get());
     }
 }

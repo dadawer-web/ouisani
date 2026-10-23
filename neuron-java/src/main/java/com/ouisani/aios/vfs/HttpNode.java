@@ -1,6 +1,7 @@
 package com.ouisani.aios.vfs;
 
 import com.ouisani.aios.core.VfsNode;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import com.ouisani.aios.core.tool.DataTypes;
 import com.ouisani.aios.core.tool.Port;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -108,7 +109,27 @@ public non-sealed class HttpNode implements VfsNode {
     }
 
     @Override
+    @Deprecated
     public boolean write(String payload) {
+        log.warn("[HttpNode] reason=governance_context_required operation=write path={}", path);
+        return false;
+    }
+
+    /**
+     * HTTP requests may only be issued after the governed action facade has
+     * installed a one-shot leaf marker.  The token does not replace the
+     * ActionEnvelope; it prevents this VFS compatibility API from becoming a
+     * second execution boundary.
+     */
+    public boolean writeGoverned(String payload, GovernedExecutionToken token) {
+        if (token == null || !token.consume()) {
+            log.warn("[HttpNode] reason=governed_token_missing_or_reused operation=write path={}", path);
+            return false;
+        }
+        return writeAfterGovernance(payload);
+    }
+
+    private boolean writeAfterGovernance(String payload) {
         try {
             // 解析 JSON: {"url": "...", "body": "...", "method": "POST"}
             var tree = objectMapper.readTree(payload);
@@ -122,11 +143,12 @@ public non-sealed class HttpNode implements VfsNode {
                 return false;
             }
 
-            System.out.printf("  🌐 [HttpNode] %s %s%n", method, url);
-            log.info("[HttpNode] Sending {} request to: {}", method, url);
+            URI requestUri = URI.create(url);
+            System.out.printf("  🌐 [HttpNode] %s %s%n", method, safeUriForLog(requestUri));
+            log.info("[HttpNode] Sending {} request to: {}", method, safeUriForLog(requestUri));
 
             HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
+                    .uri(requestUri)
                     .timeout(Duration.ofSeconds(30));
 
             if ("GET".equalsIgnoreCase(method)) {
@@ -160,5 +182,14 @@ public non-sealed class HttpNode implements VfsNode {
             responseQueue.add(errorResponse);
             return false;
         }
+    }
+
+    private static String safeUriForLog(URI uri) {
+        if (uri == null) return "<invalid-uri>";
+        StringBuilder safe = new StringBuilder();
+        if (uri.getScheme() != null) safe.append(uri.getScheme()).append("://");
+        if (uri.getRawAuthority() != null) safe.append(uri.getRawAuthority());
+        if (uri.getRawPath() != null && !uri.getRawPath().isBlank()) safe.append(uri.getRawPath());
+        return safe.length() == 0 ? "<uri>" : safe.toString();
     }
 }

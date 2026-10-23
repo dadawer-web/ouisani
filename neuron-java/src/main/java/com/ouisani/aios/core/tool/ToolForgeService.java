@@ -1,5 +1,8 @@
 package com.ouisani.aios.core.tool;
 
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
+import com.ouisani.aios.core.action.ActionGate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,6 +33,8 @@ public class ToolForgeService {
 
     /** 工具锻造记录：toolName → ForgedRecord */
     private final ConcurrentHashMap<String, ForgedRecord> forgeHistory = new ConcurrentHashMap<>();
+    private final GovernedToolExecutor governedToolExecutor = new GovernedToolExecutor(
+            ActionGate.instance());
 
     /** 锻造记录 */
     public record ForgedRecord(
@@ -114,8 +119,15 @@ public class ToolForgeService {
             return "Error: Forged tool '" + toolName + "' not found";
         }
 
-        ToolOutput result = tool.call(new DynamicForgedTool.Input(argsJson),
-                new ToolContext(agentId, sdk, workingDir));
+        DynamicForgedTool.Input input = new DynamicForgedTool.Input(argsJson);
+        ActionEnvelope envelope = ActionEnvelope.forTool(
+                null, "legacy-forged-tools", "forge-run-" + UUID.randomUUID(),
+                "forge-tool", agentId, null, null, toolName, 0,
+                toolName, "execute", toolName, argsJson);
+        GovernedToolExecutor.ExecutionResult governed = governedToolExecutor.execute(
+                envelope, tool, input, new ToolContext(agentId, sdk, workingDir),
+                new com.ouisani.aios.core.permission.PermissionChecker());
+        ToolOutput result = governed.output();
 
         // 更新调用计数
         ForgedRecord old = forgeHistory.get(toolName);

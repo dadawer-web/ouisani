@@ -5,11 +5,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.ouisani.aios.core.permission.ActionTier;
 import com.ouisani.aios.core.permission.Urgency;
+import com.ouisani.aios.core.tool.McpTool;
+import com.ouisani.aios.core.tool.ToolContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * MCP 客户端全局注册表 (The Device Manager)
@@ -27,9 +31,25 @@ public class McpClientRegistry {
 
     /** 新架构：真实的 MCP 客户端连接 */
     private final ConcurrentHashMap<String, McpClient> clients = new ConcurrentHashMap<>();
+    /** Explicit canonical scope for each compatibility client entry. */
+    private final ConcurrentHashMap<String, String> clientScopeKeys = new ConcurrentHashMap<>();
 
     /** 旧架构兼容：连接元数据 */
     private final ConcurrentHashMap<String, McpConnection> connections = new ConcurrentHashMap<>();
+
+    /**
+     * Explicit server-to-governed-facade bindings for the legacy callTool API.
+     * An empty map is intentional: callers without an application-composed
+     * canonical boundary must be rejected rather than using the old client or
+     * stub fallback.
+     */
+    private volatile Map<String, GovernedMcpHttpTransport> governedCallBindings = Map.of();
+
+    /** Explicit fixed-client bindings for canonical tools/list discovery. */
+    private volatile Map<String, GovernedMcpToolDiscovery> governedDiscoveryBindings = Map.of();
+
+    /** Explicit P4 MCP capability/execution gateways; never resolved from clients. */
+    private volatile Map<String, GovernedMcpGateway> governedGatewayBindings = Map.of();
 
     /** MCP 连接状态 */
     public enum ConnectionState {
@@ -75,11 +95,90 @@ public class McpClientRegistry {
     }
 
     private McpClientRegistry() {
-        autoDiscoverAndMount();
+        this(true);
+    }
+
+    public McpClientRegistry(boolean autoDiscover) {
+        if (autoDiscover) {
+            autoDiscoverAndMount();
+        }
     }
 
     public static McpClientRegistry getInstance() { return INSTANCE; }
     public static McpClientRegistry instance() { return INSTANCE; }
+
+    /**
+     * Compose fixed governed MCP call facades.  The map is copied before it is
+     * published and is never resolved from {@link #clients} at call time.
+     */
+    public void configureGovernedMcpCallBindings(
+            Map<String, GovernedMcpHttpTransport> bindings) {
+        if (bindings == null) {
+            throw new IllegalArgumentException("governed MCP call bindings must not be null");
+        }
+        bindings.forEach((serverName, facade) -> {
+            if (serverName == null || serverName.isBlank()) {
+                throw new IllegalArgumentException("governed MCP server binding is invalid");
+            }
+            if (facade == null) {
+                throw new IllegalArgumentException("governed MCP facade must not be null");
+            }
+            String fixedServer = facade.boundServerName();
+            if (fixedServer != null && !serverName.equals(fixedServer)) {
+                throw new IllegalArgumentException("governed MCP server binding mismatch");
+            }
+        });
+        governedCallBindings = Map.copyOf(bindings);
+        log.info("[MCP Registry] governed call bindings configured: count={}",
+                governedCallBindings.size());
+    }
+
+    /**
+     * Compose fixed MCP discovery facades.  Discovery never resolves a client
+     * from this registry at operation time; the injected facade owns one
+     * client and one canonical Action/Evidence boundary.
+     */
+    public void configureGovernedMcpDiscoveryBindings(
+            Map<String, GovernedMcpToolDiscovery> bindings) {
+        if (bindings == null) {
+            throw new IllegalArgumentException("governed MCP discovery bindings must not be null");
+        }
+        bindings.forEach((serverName, facade) -> {
+            if (serverName == null || serverName.isBlank()) {
+                throw new IllegalArgumentException("governed MCP discovery server binding is invalid");
+            }
+            if (facade == null) {
+                throw new IllegalArgumentException("governed MCP discovery facade must not be null");
+            }
+            if (!serverName.equals(facade.fixedServerName())) {
+                throw new IllegalArgumentException("governed MCP discovery server binding mismatch");
+            }
+        });
+        governedDiscoveryBindings = Map.copyOf(bindings);
+        log.info("[MCP Registry] governed discovery bindings configured: count={}",
+                governedDiscoveryBindings.size());
+    }
+
+    /**
+     * Compose the P4 capability gateway.  This is an explicit application
+     * binding only; a registry client, endpoint, or credential is never
+     * inferred at operation time.
+     */
+    public void configureGovernedMcpGatewayBindings(
+            Map<String, GovernedMcpGateway> bindings) {
+        if (bindings == null) {
+            throw new IllegalArgumentException("governed MCP gateway bindings must not be null");
+        }
+        bindings.forEach((serverName, gateway) -> {
+            if (serverName == null || serverName.isBlank() || gateway == null
+                    || !serverName.equals(gateway.serverName())) {
+                throw new IllegalArgumentException("governed MCP gateway server binding mismatch");
+            }
+        });
+        governedGatewayBindings = Map.copyOf(bindings);
+        log.info("[MCP Registry] governed gateway bindings configured: count={}",
+                governedGatewayBindings.size());
+    }
 
     // ── 自动发现与引导挂载 ──
 
@@ -190,36 +289,67 @@ public class McpClientRegistry {
      * 默认使用 Stdio 传输。
      */
     public synchronized void mountServer(String serverName, List<String> commandArgs) {
-        if (clients.containsKey(serverName)) {
-            log.warn("[MCP Registry] 服务器 '{}' 已挂载", serverName);
-            return;
+        McpConnection conn = new McpConnection(serverName, new McpConfigManager.McpServerConfig(
+                serverName, "stdio", null, commandArgs, Map.of(), Map.of(),
+                McpConfigManager.ConfigScope.PROJECT));
+        conn.setState(ConnectionState.FAILED);
+        if (serverName != null && !serverName.isBlank()) connections.put(serverName, conn);
+        log.warn("[MCP Registry] reason=MCP_REGISTRY_CANONICAL_CONTEXT_REQUIRED server='{}'",
+                serverName);
+    }
+
+    /**
+     * Canonical stdio mount.  The compatibility registry may expose the
+     * connected client for old read/discovery projections, but it never
+     * chooses the process boundary or an authorization context itself.
+     */
+    public synchronized McpConnection mountServerGoverned(
+            String serverName, List<String> commandArgs,
+            McpStdioTransport.CanonicalProcessStartContext context,
+            McpStdioTransport.CanonicalProcessStartBoundary boundary,
+            Supplier<McpClient> clientFactory) {
+        McpConnection conn = new McpConnection(serverName, new McpConfigManager.McpServerConfig(
+                serverName, "stdio", null, commandArgs, Map.of(), Map.of(),
+                McpConfigManager.ConfigScope.PROJECT));
+        if (serverName == null || serverName.isBlank()
+                || commandArgs == null || commandArgs.isEmpty()
+                || context == null || !serverName.equals(context.serverName())
+                || boundary == null || clientFactory == null) {
+            conn.setState(ConnectionState.FAILED);
+            if (serverName != null && !serverName.isBlank()) connections.put(serverName, conn);
+            log.warn("[MCP Registry] reason=MCP_REGISTRY_CANONICAL_CONTEXT_INVALID");
+            return conn;
+        }
+
+        String scopeKey = McpClient.canonicalSessionScope(context);
+        McpClient existing = clients.get(serverName);
+        if (existing != null) {
+            if (scopeKey.equals(clientScopeKeys.get(serverName))) {
+                conn.setState(ConnectionState.CONNECTED);
+                connections.put(serverName, conn);
+                return conn;
+            }
+            conn.setState(ConnectionState.FAILED);
+            connections.put(serverName, conn);
+            log.warn("[MCP Registry] reason=MCP_REGISTRY_SCOPE_CONFLICT server='{}'", serverName);
+            return conn;
         }
 
         try {
-            McpClient client = new McpClient(serverName);
-            client.connect(commandArgs);
+            McpClient client = McpClient.getOrCreateSession(serverName, commandArgs,
+                    SessionLifecycle.KEEP_ALIVE, context, boundary, clientFactory);
             clients.put(serverName, client);
-
-            // 同步更新旧架构的连接元数据
-            McpConnection conn = new McpConnection(serverName, new McpConfigManager.McpServerConfig(
-                    serverName, "stdio", null, commandArgs, Map.of(), Map.of(),
-                    McpConfigManager.ConfigScope.PROJECT
-            ));
+            clientScopeKeys.put(serverName, scopeKey);
             conn.setState(ConnectionState.CONNECTED);
             connections.put(serverName, conn);
-
-            log.info("[MCP Registry] 服务器 '{}' 挂载成功", serverName);
-        } catch (Exception e) {
-            log.error("[MCP Registry] 服务器 '{}' 挂载失败: {}", serverName, e.getMessage());
-
-            // 记录失败状态
-            McpConnection conn = new McpConnection(serverName, new McpConfigManager.McpServerConfig(
-                    serverName, "stdio", null, commandArgs, Map.of(), Map.of(),
-                    McpConfigManager.ConfigScope.PROJECT
-            ));
+            log.info("[MCP Registry] governed stdio server mounted: server='{}'", serverName);
+        } catch (Exception failure) {
             conn.setState(ConnectionState.FAILED);
             connections.put(serverName, conn);
+            log.warn("[MCP Registry] reason=MCP_REGISTRY_GOVERNED_MOUNT_FAILED class={}",
+                    failure.getClass().getSimpleName());
         }
+        return conn;
     }
 
     /**
@@ -233,36 +363,27 @@ public class McpClientRegistry {
      * @param headers    额外的 HTTP 头（如 Authorization: Bearer xxx）
      */
     public synchronized void mountHttpServer(String serverName, String serverUrl, Map<String, String> headers) {
-        if (clients.containsKey(serverName)) {
-            log.warn("[MCP Registry] 服务器 '{}' 已挂载", serverName);
-            return;
-        }
+        McpConfigManager.McpServerConfig config = new McpConfigManager.McpServerConfig(
+                serverName, "http", serverUrl, null, headers == null ? Map.of() : Map.copyOf(headers),
+                Map.of(), McpConfigManager.ConfigScope.PROJECT);
+        McpConnection conn = new McpConnection(serverName, config);
+        conn.setState(ConnectionState.FAILED);
+        if (serverName != null && !serverName.isBlank()) connections.put(serverName, conn);
+        log.warn("[MCP Registry] reason=MCP_REGISTRY_CANONICAL_CONTEXT_REQUIRED operation=mount_http");
+    }
 
-        try {
-            McpHttpTransport httpTransport = new McpHttpTransport(serverUrl, headers);
-            McpClient client = new McpClient(serverName, httpTransport);
-            client.connectHttp();
-            clients.put(serverName, client);
-
-            // 同步更新旧架构的连接元数据
-            McpConnection conn = new McpConnection(serverName, new McpConfigManager.McpServerConfig(
-                    serverName, "http", serverUrl, null, headers, Map.of(),
-                    McpConfigManager.ConfigScope.PROJECT
-            ));
-            conn.setState(ConnectionState.CONNECTED);
-            connections.put(serverName, conn);
-
-            log.info("[MCP Registry] HTTP 服务器 '{}' 挂载成功", serverName);
-        } catch (Exception e) {
-            log.error("[MCP Registry] HTTP 服务器 '{}' 挂载失败: {}", serverName, e.getMessage());
-
-            McpConnection conn = new McpConnection(serverName, new McpConfigManager.McpServerConfig(
-                    serverName, "http", serverUrl, null, headers, Map.of(),
-                    McpConfigManager.ConfigScope.PROJECT
-            ));
-            conn.setState(ConnectionState.FAILED);
-            connections.put(serverName, conn);
-        }
+    /**
+     * Canonical HTTP mount.  The old mount signature above remains a
+     * compatibility projection but cannot create a client or touch the
+     * endpoint.  This explicit overload delegates to the already governed
+     * registration path and therefore keeps the client/transport fixed.
+     */
+    public synchronized McpConnection mountHttpServerGoverned(
+            String serverName, McpConfigManager.McpServerConfig config,
+            McpHttpTransport.CanonicalHttpConnectionContext context,
+            McpHttpTransport.CanonicalHttpConnectionBoundary boundary,
+            Supplier<McpClient> clientFactory) {
+        return registerHttpGoverned(serverName, config, context, boundary, clientFactory);
     }
 
     /**
@@ -270,30 +391,32 @@ public class McpClientRegistry {
      */
     public synchronized void unmountServer(String serverName) {
         McpClient client = clients.remove(serverName);
+        clientScopeKeys.remove(serverName);
         if (client != null) {
-            client.disconnect();
+            client.releaseFromSessionRegistry();
         }
         connections.remove(serverName);
         log.info("[MCP Registry] 服务器 '{}' 已卸载", serverName);
     }
 
     /**
-     * 获取真实 MCP 客户端。
+     * Compatibility client lookup is intentionally fail-closed.  A client
+     * object is an authority-bearing transport handle, not a read-only
+     * projection.  Callers must use an explicitly composed governed facade;
+     * the registry never infers that scope from its in-memory cache.
      */
     public McpClient getClient(String serverName) {
-        McpClient client = clients.get(serverName);
-        if (client == null) {
-            throw new RuntimeException("MCP 服务器 '" + serverName + "' 未挂载或离线");
-        }
-        return client;
+        log.warn("[MCP Registry] reason=MCP_CLIENT_CANONICAL_CONTEXT_REQUIRED");
+        throw new IllegalStateException("MCP_CLIENT_CANONICAL_CONTEXT_REQUIRED");
     }
 
     /**
      * 卸载所有 MCP 服务器。
      */
     public void unmountAll() {
-        clients.values().forEach(McpClient::disconnect);
+        clients.values().forEach(McpClient::releaseFromSessionRegistry);
         clients.clear();
+        clientScopeKeys.clear();
         connections.values().forEach(c -> c.setState(ConnectionState.DISCONNECTED));
         connections.clear();
         log.info("[MCP Registry] 所有服务器已卸载");
@@ -312,19 +435,28 @@ public class McpClientRegistry {
         McpConnection conn = new McpConnection(serverName, config);
         connections.put(serverName, conn);
 
+        String type = config.type();
+        if ("stdio".equals(type)) {
+            conn.setState(ConnectionState.FAILED);
+            log.warn("[McpClientRegistry] reason=MCP_REGISTRY_CANONICAL_CONTEXT_REQUIRED server='{}'",
+                    serverName);
+            return conn;
+        }
+
+        if ("http".equals(type) || "sse".equals(type)) {
+            conn.setState(ConnectionState.FAILED);
+            log.warn("[McpClientRegistry] reason=MCP_REGISTRY_CANONICAL_CONTEXT_REQUIRED server='{}' type={}",
+                    serverName, type);
+            return conn;
+        }
+
         if (clients.containsKey(serverName)) {
             log.info("[McpClientRegistry] 服务器 '{}' 已有活跃客户端，跳过", serverName);
             return conn;
         }
 
-        String type = config.type();
         try {
-            if ("stdio".equals(type) && config.command() != null) {
-                McpClient client = new McpClient(serverName);
-                client.connect(config.command());
-                clients.put(serverName, client);
-                conn.setState(ConnectionState.CONNECTED);
-            } else if ("http".equals(type) || "sse".equals(type)) {
+            if ("http".equals(type) || "sse".equals(type)) {
                 String url = config.url();
                 if (url == null || url.isEmpty()) {
                     throw new RuntimeException("HTTP/SSE 服务器需要有效的 URL");
@@ -346,6 +478,113 @@ public class McpClientRegistry {
         }
 
         log.info("[McpClientRegistry] 已注册: {} (类型: {})", serverName, type);
+        return conn;
+    }
+
+    /**
+     * Canonical stdio registration.  Configuration metadata is projected to
+     * the compatibility connection only after the explicit process boundary
+     * has completed its governed handshake.
+     */
+    public synchronized McpConnection registerStdioGoverned(
+            String serverName, McpConfigManager.McpServerConfig config,
+            McpStdioTransport.CanonicalProcessStartContext context,
+            McpStdioTransport.CanonicalProcessStartBoundary boundary,
+            Supplier<McpClient> clientFactory) {
+        McpConnection conn = new McpConnection(serverName, config);
+        if (serverName == null || serverName.isBlank() || config == null
+                || !"stdio".equals(config.type()) || config.command() == null
+                || config.command().isEmpty() || context == null
+                || !serverName.equals(context.serverName()) || boundary == null
+                || clientFactory == null) {
+            conn.setState(ConnectionState.FAILED);
+            if (serverName != null && !serverName.isBlank()) connections.put(serverName, conn);
+            log.warn("[MCP Registry] reason=MCP_REGISTRY_STDIO_CONTEXT_INVALID");
+            return conn;
+        }
+
+        String scopeKey = McpClient.canonicalSessionScope(context);
+        McpClient existing = clients.get(serverName);
+        if (existing != null) {
+            if (scopeKey.equals(clientScopeKeys.get(serverName))) {
+                conn.setState(ConnectionState.CONNECTED);
+            } else {
+                conn.setState(ConnectionState.FAILED);
+                log.warn("[MCP Registry] reason=MCP_REGISTRY_SCOPE_CONFLICT server='{}'", serverName);
+            }
+            connections.put(serverName, conn);
+            return conn;
+        }
+
+        try {
+            McpClient client = McpClient.getOrCreateSession(serverName, config.command(),
+                    SessionLifecycle.KEEP_ALIVE, context, boundary, clientFactory);
+            clients.put(serverName, client);
+            clientScopeKeys.put(serverName, scopeKey);
+            conn.setState(ConnectionState.CONNECTED);
+        } catch (Exception failure) {
+            conn.setState(ConnectionState.FAILED);
+            log.warn("[MCP Registry] reason=MCP_REGISTRY_GOVERNED_REGISTER_FAILED class={}",
+                    failure.getClass().getSimpleName());
+        }
+        connections.put(serverName, conn);
+        return conn;
+    }
+
+    /**
+     * Canonical HTTP/SSE registration.  The registry only keeps a compatibility
+     * projection; the injected client, transport boundary and canonical
+     * context own authorization, durable claiming and network I/O.
+     */
+    public synchronized McpConnection registerHttpGoverned(
+            String serverName, McpConfigManager.McpServerConfig config,
+            McpHttpTransport.CanonicalHttpConnectionContext context,
+            McpHttpTransport.CanonicalHttpConnectionBoundary boundary,
+            Supplier<McpClient> clientFactory) {
+        McpConnection conn = new McpConnection(serverName, config);
+        if (serverName == null || serverName.isBlank() || config == null
+                || !("http".equals(config.type()) || "sse".equals(config.type()))
+                || config.url() == null || config.url().isBlank()
+                || context == null || !serverName.equals(context.serverName())
+                || !context.endpointDigest().equals(McpHttpTransport.endpointDigest(config.url()))
+                || boundary == null || clientFactory == null) {
+            conn.setState(ConnectionState.FAILED);
+            if (serverName != null && !serverName.isBlank()) connections.put(serverName, conn);
+            log.warn("[MCP Registry] reason=MCP_REGISTRY_HTTP_CONTEXT_INVALID");
+            return conn;
+        }
+
+        String scopeKey = McpClient.canonicalSessionScope(context);
+        McpClient existing = clients.get(serverName);
+        if (existing != null) {
+            if (scopeKey.equals(clientScopeKeys.get(serverName))) {
+                conn.setState(ConnectionState.CONNECTED);
+            } else {
+                conn.setState(ConnectionState.FAILED);
+                log.warn("[MCP Registry] reason=MCP_REGISTRY_SCOPE_CONFLICT server='{}'", serverName);
+            }
+            connections.put(serverName, conn);
+            return conn;
+        }
+
+        try {
+            McpClient client = Objects.requireNonNull(clientFactory.get(),
+                    "MCP HTTP client factory returned null");
+            if (!serverName.equals(client.serverName())) {
+                throw new IOException("MCP_HTTP_CLIENT_SERVER_MISMATCH");
+            }
+            client.configureCanonicalHttpBoundary(boundary);
+            client.connectHttpGoverned(context);
+            clients.put(serverName, client);
+            clientScopeKeys.put(serverName, scopeKey);
+            conn.setState(ConnectionState.CONNECTED);
+            log.info("[MCP Registry] governed HTTP server registered: server='{}'", serverName);
+        } catch (Exception failure) {
+            conn.setState(ConnectionState.FAILED);
+            log.warn("[MCP Registry] reason=MCP_REGISTRY_GOVERNED_HTTP_REGISTER_FAILED class={}",
+                    failure.getClass().getSimpleName());
+        }
+        connections.put(serverName, conn);
         return conn;
     }
 
@@ -380,8 +619,9 @@ public class McpClientRegistry {
      * 断开所有连接。
      */
     public void disconnectAll() {
-        clients.values().forEach(McpClient::disconnect);
+        clients.values().forEach(McpClient::releaseFromSessionRegistry);
         clients.clear();
+        clientScopeKeys.clear();
         connections.values().forEach(c -> c.setState(ConnectionState.DISCONNECTED));
         connections.clear();
         log.info("[McpClientRegistry] 所有连接已关闭");
@@ -398,88 +638,188 @@ public class McpClientRegistry {
     }
 
     /**
-     * 兼容旧 callTool() — 通过真实 McpClient 执行 MCP tools/call。
+     * Compatibility call with no canonical context.  It remains source
+     * compatible but is deliberately fail-closed; no client or stub fallback
+     * is allowed to execute a tools/call request.
      */
     public Object callTool(String serverName, String toolName, Map<String, Object> args) {
-        // 优先使用新架构的真实客户端
-        McpClient client = clients.get(serverName);
-        if (client != null) {
-            try {
-                ObjectNode params = MAPPER.createObjectNode();
-                params.put("name", toolName);
-                params.set("arguments", MAPPER.valueToTree(args));
-
-                JsonNode result = client.request("tools/call", params, 30_000);
-
-                // 同步更新旧架构的工具列表（懒发现）
-                syncToolsFromClient(serverName, client);
-
-                return MAPPER.treeToValue(result, Map.class);
-            } catch (Exception e) {
-                return Map.of("error", "MCP 调用失败: " + e.getMessage());
-            }
-        }
-
-        // 回退到旧架构的 stub
-        McpConnection conn = connections.get(serverName);
-        if (conn == null) {
-            return Map.of("error", "MCP 服务器 '" + serverName + "' 未连接");
-        }
-        return Map.of("server", serverName, "tool", toolName, "args", args, "status", "dispatched");
+        return callTool(serverName, toolName, args, null);
     }
 
     /**
-     * 兼容旧 listTools() — 通过真实 McpClient 执行 MCP tools/list。
+     * Execute one MCP tools/call through a fixed governed facade.
+     *
+     * <p>The Registry owns discovery/connection compatibility, but it is not
+     * an execution authority.  The caller must provide the complete
+     * request-scoped Action/Delegation/Evidence context, and the configured
+     * facade owns ActionGate, digest validation, durable idempotency and the
+     * actual client invocation.</p>
      */
-    public Object listTools(String serverName) {
-        McpClient client = clients.get(serverName);
-        if (client != null) {
-            try {
-                JsonNode result = client.request("tools/list", null, 10_000);
-                syncToolsFromClient(serverName, client);
-                return MAPPER.treeToValue(result, Map.class);
-            } catch (Exception e) {
-                return List.of();
-            }
+    public Object callTool(String serverName, String toolName, Map<String, Object> args,
+                           McpToolExecutionContext executionContext) {
+        if (serverName == null || serverName.isBlank()) {
+            return governedError("MCP_SERVER_INVALID");
+        }
+        if (toolName == null || toolName.isBlank()) {
+            return governedError("MCP_TOOL_INVALID");
+        }
+        if (executionContext == null) {
+            log.warn("[MCP Registry] reason=governance_context_required");
+            return governedError("MCP_GOVERNANCE_CONTEXT_REQUIRED");
+        }
+        if (!targetMatchesCall(executionContext.action().target(), serverName, toolName)) {
+            log.warn("[MCP Registry] reason=canonical_target_mismatch");
+            return governedError("MCP_CANONICAL_TARGET_MISMATCH");
         }
 
-        McpConnection conn = connections.get(serverName);
-        if (conn == null) {
-            return List.of();
+        GovernedMcpHttpTransport governed = governedCallBindings.get(serverName);
+        if (governed == null) {
+            log.warn("[MCP Registry] reason=governed_server_not_bound");
+            return governedError("MCP_GOVERNED_SERVER_NOT_BOUND");
         }
-        return conn.tools();
-    }
-
-    /**
-     * 从 MCP 客户端同步工具列表到旧架构的 McpConnection。
-     */
-    private void syncToolsFromClient(String serverName, McpClient client) {
-        McpConnection conn = connections.get(serverName);
-        if (conn == null) return;
 
         try {
-            JsonNode result = client.request("tools/list", null, 10_000);
-            if (result != null && result.has("tools")) {
-                for (JsonNode toolNode : result.get("tools")) {
-                    String name = toolNode.path("name").asText();
-                    String desc = toolNode.path("description").asText("");
-                    String schema = toolNode.path("inputSchema").toString();
-
-                    // 解析 annotations.tier / urgency（MCP 自定义扩展，未知值降级到默认）
-                    JsonNode ann = toolNode.path("annotations");
-                    ActionTier tier = ActionTier.fromString(ann.path("tier").asText(""));
-                    Urgency urgency = Urgency.fromString(ann.path("urgency").asText(""));
-
-                    // 避免重复添加
-                    boolean exists = conn.tools().stream()
-                            .anyMatch(t -> t.name().equals(name));
-                    if (!exists) {
-                        conn.addTool(new McpToolDef(name, desc, schema, serverName, tier, urgency));
-                    }
-                }
+            String argumentsJson = MAPPER.writeValueAsString(args == null ? Map.of() : args);
+            String message = McpTool.toJsonRpcMessage(
+                    new McpTool.Input(serverName, toolName, argumentsJson),
+                    executionContext.action().actionId());
+            ToolContext context = new ToolContext(executionContext.action().agentId(), null, "");
+            GovernedMcpHttpTransport.ExecutionResult result = governed.execute(
+                    executionContext.action(), message, context,
+                    executionContext.permissionChecker(), executionContext.delegationContext(),
+                    executionContext.evidenceContext());
+            if (!result.success()) {
+                log.warn("[MCP Registry] reason=governed_call_rejected code={}",
+                        safeReason(result.reasonCode()));
+                return governedError("MCP_GOVERNED_CALL_REJECTED:" + safeReason(result.reasonCode()));
             }
+            return legacyResult(result);
+        } catch (Exception failure) {
+            log.warn("[MCP Registry] reason=governed_call_failed class={}",
+                    failure.getClass().getSimpleName());
+            return governedError("MCP_GOVERNED_CALL_FAILED");
+        }
+    }
+
+    private static boolean targetMatchesCall(String target, String serverName, String toolName) {
+        return target != null && target.equals("mcp://" + serverName + "/" + toolName);
+    }
+
+    private static Object governedError(String code) {
+        return Map.of("error", code);
+    }
+
+    private Object legacyResult(GovernedMcpHttpTransport.ExecutionResult result) {
+        if (result.duplicate()) {
+            return Map.of("status", "replayed");
+        }
+        String response = result.mcpResult().message();
+        try {
+            JsonNode parsed = MAPPER.readTree(response);
+            if (parsed != null && parsed.isObject()) {
+                return MAPPER.treeToValue(parsed, Map.class);
+            }
+        } catch (Exception ignored) {
+            // HTTP facades intentionally return a stable acknowledgement, not
+            // a raw response body; keep the compatibility shape bounded.
+        }
+        return Map.of("status", "dispatched");
+    }
+
+    private static String safeReason(String reason) {
+        return reason != null && reason.matches("[A-Za-z0-9_:-]{1,128}")
+                ? reason : "mcp_execution_rejected";
+    }
+
+    /**
+     * Compatibility listTools() is deliberately fail-closed.  The old
+     * signature has no Run/identity/delegation/evidence context, so it must
+     * not read a client or send a discovery request.
+     */
+    public Object listTools(String serverName) {
+        log.warn("[MCP Registry] reason=MCP_DISCOVERY_GOVERNANCE_CONTEXT_REQUIRED");
+        return Map.of("error", "MCP_DISCOVERY_GOVERNANCE_CONTEXT_REQUIRED");
+    }
+
+    /**
+     * Canonical tools/list discovery through an explicitly bound fixed client.
+     * The compatibility tool catalog is updated only after the governed
+     * operation succeeds; it remains a projection, not an authority.
+     */
+    public Object listToolsGoverned(String serverName,
+                                    McpDiscoveryExecutionContext context) {
+        if (serverName == null || serverName.isBlank()) {
+            return Map.of("error", "MCP_DISCOVERY_SERVER_INVALID");
+        }
+        if (context == null) {
+            return Map.of("error", "MCP_DISCOVERY_GOVERNANCE_CONTEXT_REQUIRED");
+        }
+        if (!serverName.equals(context.serverName())) {
+            return Map.of("error", "MCP_DISCOVERY_SERVER_CONTEXT_MISMATCH");
+        }
+        GovernedMcpToolDiscovery discovery = governedDiscoveryBindings.get(serverName);
+        if (discovery == null) {
+            log.warn("[MCP Registry] reason=MCP_DISCOVERY_SERVER_NOT_BOUND");
+            return Map.of("error", "MCP_DISCOVERY_SERVER_NOT_BOUND");
+        }
+
+        GovernedMcpToolDiscovery.DiscoveryResult result = discovery.execute(context);
+        if (!result.success()) {
+            return Map.of("error", safeReason(result.reasonCode()));
+        }
+        McpConnection conn = connections.get(serverName);
+        try {
+            JsonNode parsed = MAPPER.readTree(result.json());
+            syncToolsFromResult(serverName, conn, parsed);
+            return parsed == null || !parsed.isObject()
+                    ? Map.of("error", "MCP_DISCOVERY_RESPONSE_INVALID")
+                    : MAPPER.treeToValue(parsed, Map.class);
         } catch (Exception e) {
-            log.debug("[MCP Registry] 服务器 '{}' 工具同步跳过: {}", serverName, e.getMessage());
+            log.warn("[MCP Registry] reason=MCP_DISCOVERY_RESPONSE_INVALID");
+            return Map.of("error", "MCP_DISCOVERY_RESPONSE_INVALID");
+        }
+    }
+
+    /** P4 capability discovery; missing explicit gateway is a structured denial. */
+    public GovernedMcpGateway.DiscoveryResult discoverCapabilitiesGoverned(
+            String serverName, McpDiscoveryExecutionContext context) {
+        if (serverName == null || serverName.isBlank()) {
+            return GovernedMcpGateway.DiscoveryResult.rejected("MCP_DISCOVERY_SERVER_INVALID");
+        }
+        GovernedMcpGateway gateway = governedGatewayBindings.get(serverName);
+        if (gateway == null) {
+            return GovernedMcpGateway.DiscoveryResult.rejected("MCP_GATEWAY_NOT_BOUND");
+        }
+        return gateway.discover(context);
+    }
+
+    /** P4 governed call; this method has no client or tool fallback. */
+    public GovernedMcpGateway.ExecutionResult executeGoverned(
+            String serverName, GovernedMcpGateway.ExecutionRequest request) {
+        if (serverName == null || serverName.isBlank()) {
+            return GovernedMcpGateway.ExecutionResult.rejected("MCP_SERVER_INVALID");
+        }
+        GovernedMcpGateway gateway = governedGatewayBindings.get(serverName);
+        if (gateway == null) {
+            return GovernedMcpGateway.ExecutionResult.rejected("MCP_GATEWAY_NOT_BOUND");
+        }
+        return gateway.execute(request);
+    }
+
+    private void syncToolsFromResult(String serverName, McpConnection conn, JsonNode result) {
+        if (conn == null || result == null || !result.has("tools") || !result.get("tools").isArray()) {
+            return;
+        }
+        for (JsonNode toolNode : result.get("tools")) {
+            String name = toolNode.path("name").asText();
+            if (name.isBlank()) continue;
+            String desc = toolNode.path("description").asText("");
+            String schema = toolNode.path("inputSchema").toString();
+            JsonNode ann = toolNode.path("annotations");
+            ActionTier tier = ActionTier.fromString(ann.path("tier").asText(""));
+            Urgency urgency = Urgency.fromString(ann.path("urgency").asText(""));
+            boolean exists = conn.tools().stream().anyMatch(t -> t.name().equals(name));
+            if (!exists) conn.addTool(new McpToolDef(name, desc, schema, serverName, tier, urgency));
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.ouisani.aios.core.remote;
 
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,29 +55,48 @@ public final class SshExecutor implements RemoteExecutor {
         if (config == null) return RemoteResult.configError("config is null");
         if (command == null || command.isBlank()) return RemoteResult.configError("command is empty");
 
+        // Keep the legacy RemoteExecutor surface source-compatible, but never
+        // let it reach a pluggable CommandRunner.  A custom runner could be a
+        // real side-effect implementation, so the denial must happen here,
+        // before argv construction or logging.
+        return RemoteResult.configError("ssh_requires_governed_executor");
+    }
+
+    /** Execute SSH only after the fixed governed Tool has supplied a token. */
+    public RemoteResult executeGoverned(RemoteExecutorConfig config, String command,
+                                        String workingDir, GovernedExecutionToken token) {
+        if (config == null) return RemoteResult.configError("config is null");
+        if (command == null || command.isBlank()) return RemoteResult.configError("command is empty");
+        if (token == null || !(runner instanceof GovernedCommandRunner governedRunner)) {
+            return RemoteResult.configError("ssh_requires_governed_executor");
+        }
+
         List<String> argv = buildSshArgv(config);
         String remoteShell = buildRemoteShell(config, command, workingDir, config.env());
         argv.add(remoteShell);
 
         long start = System.currentTimeMillis();
-        log.info("[SshExecutor] 执行: host={}, user={}, cmd={}",
-                config.host(), config.user(), command);
+        log.info("[SshExecutor] execute host={}, user={}, argvCount={}",
+                safe(config.host()), safe(config.user()), argv.size());
 
-        CommandRunner.CommandResult r = runner.run(argv, null, null, config.timeoutSeconds());
+        CommandRunner.CommandResult r = governedRunner.runGoverned(
+                argv, null, null, config.timeoutSeconds(), token);
         long elapsed = System.currentTimeMillis() - start;
 
         if (r.timedOut()) {
-            log.warn("[SshExecutor] 超时 ({}ms): host={}, cmd={}", elapsed, config.host(), command);
+            log.warn("[SshExecutor] reason=timeout elapsedMs={} host={}",
+                    elapsed, safe(config.host()));
             return RemoteResult.timeout(elapsed);
         }
 
         if (r.exitCode() == 0) {
-            log.info("[SshExecutor] 成功 ({}ms): host={}", elapsed, config.host());
+            log.info("[SshExecutor] completed elapsedMs={} host={}",
+                    elapsed, safe(config.host()));
             return RemoteResult.success(r.stdout(), elapsed);
         }
 
-        log.warn("[SshExecutor] 失败 exit={} ({}ms): host={}, stderr={}",
-                r.exitCode(), elapsed, config.host(), r.stderr());
+        log.warn("[SshExecutor] reason=remote_exit exitCode={} elapsedMs={} host={}",
+                r.exitCode(), elapsed, safe(config.host()));
         return RemoteResult.failure(r.exitCode(), r.stdout(), r.stderr(), elapsed);
     }
 
@@ -142,5 +162,9 @@ public final class SshExecutor implements RemoteExecutor {
         if (s == null || s.isEmpty()) return "''";
         if (s.matches("[A-Za-z0-9_./:=@,+~-]+")) return s; // 安全字符免引号
         return "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    private static String safe(String value) {
+        return value == null || value.isBlank() ? "<unset>" : value;
     }
 }

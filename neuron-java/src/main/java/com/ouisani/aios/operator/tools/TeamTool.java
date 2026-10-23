@@ -1,10 +1,13 @@
 package com.ouisani.aios.operator.tools;
 
+import com.ouisani.aios.core.controlplane.domain.common.StableId;
+import com.ouisani.aios.core.controlplane.domain.message.AgentMessageEnvelope;
 import com.ouisani.aios.core.team.TeamManager;
 import com.ouisani.aios.core.team.TeamManager.*;
 import com.ouisani.aios.core.tool.Tool;
 import com.ouisani.aios.core.tool.ToolContext;
 import com.ouisani.aios.core.tool.ToolInput;
+import com.ouisani.aios.core.tool.ToolMessageContext;
 import com.ouisani.aios.core.tool.ToolOutput;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -79,14 +82,14 @@ public class TeamTool implements Tool<TeamTool.Input> {
             return switch (input.action()) {
                 case "create" -> handleCreate(input);
                 case "delete" -> handleDelete(input);
-                case "send_message" -> handleSendMessage(input);
-                case "task_create" -> handleTaskCreate(input);
+                case "send_message" -> handleSendMessage(input, context);
+                case "task_create" -> handleTaskCreate(input, context);
                 case "task_list" -> handleTaskList(input);
                 case "task_update" -> handleTaskUpdate(input);
                 case "status" -> handleStatus(input);
-                case "shutdown_request" -> handleShutdownRequest(input);
-                case "shutdown_approve" -> handleShutdownApprove(input);
-                case "shutdown_reject" -> handleShutdownReject(input);
+                case "shutdown_request" -> handleShutdownRequest(input, context);
+                case "shutdown_approve" -> handleShutdownApprove(input, context);
+                case "shutdown_reject" -> handleShutdownReject(input, context);
                 default -> ToolOutput.fail("Unknown team action: " + input.action());
             };
         } catch (Exception e) {
@@ -132,22 +135,93 @@ public class TeamTool implements Tool<TeamTool.Input> {
         return ToolOutput.ok("Team '" + input.teamName() + "' deleted.");
     }
 
-    private ToolOutput handleSendMessage(Input input) {
+    private ToolOutput handleSendMessage(Input input, ToolContext context) {
         if (input.targetId() == null || input.message() == null) {
             return ToolOutput.fail("send_message requires target_id and message");
         }
-        TeamManager.instance().sendMessage(input.teamName(), input.agentId(), input.targetId(), input.message());
-        return ToolOutput.ok("Message sent to " + input.targetId() + " in team '" + input.teamName() + "'");
+        // Team membership and wildcard delivery were a legacy in-process
+        // mailbox boundary.  Reuse the canonical message tool so the caller
+        // must provide Organization/Run/AgentInstance/sequence context and a
+        // stable single recipient.  Missing context fails closed.
+        ToolOutput result = new com.ouisani.aios.core.tool.SendMessageTool().call(
+                new com.ouisani.aios.core.tool.SendMessageTool.Input(
+                        input.targetId(), input.message(), "team_message"), context);
+        if (!result.success()) return result;
+        return ToolOutput.ok("Team message accepted by canonical boundary\n" + result.toText());
     }
 
-    private ToolOutput handleTaskCreate(Input input) {
+    private ToolOutput handleTaskCreate(Input input, ToolContext context) {
         if (input.description() == null) {
             return ToolOutput.fail("task_create requires description");
         }
-        TeamTask task = TeamManager.instance().createTask(
-                input.teamName(), input.agentId(), input.description(), input.assigneeId());
+        if (input.assigneeId() == null || input.assigneeId().isBlank()
+                || "unassigned".equals(input.assigneeId())) {
+            // Creating an unassigned local task has no mailbox side effect;
+            // retain the legacy task-list behavior until its lifecycle is
+            // migrated separately.
+            TeamTask task = TeamManager.instance().createTask(
+                    input.teamName(), input.agentId(), input.description(), input.assigneeId());
+            return taskCreated(task);
+        }
+
+        if (context == null || context.messageContext() == null) {
+            return ToolOutput.fail("TASK_ASSIGNMENT_CONTEXT_MISSING");
+        }
+        ToolMessageContext messageContext = context.messageContext();
+        if (!java.util.Objects.equals(context.agentId(), messageContext.fromAgentInstanceId().value())) {
+            return ToolOutput.fail("TASK_ASSIGNMENT_SOURCE_MISMATCH");
+        }
+
+        final StableId assignee;
+        try {
+            assignee = new StableId(input.assigneeId());
+        } catch (IllegalArgumentException invalidAssignee) {
+            return ToolOutput.fail("TASK_ASSIGNMENT_TARGET_INVALID");
+        }
+
+        // The canonical message id is also the task idempotency key.  A
+        // retry can therefore not create a second task or deliver a second
+        // TASK_HANDOFF after a process boundary.
+        String stableTaskId = "task_" + messageContext.messageId().value();
+        java.util.concurrent.atomic.AtomicReference<ToolMessageContext.SendResult> delivery =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final TeamTask task;
+        try {
+            task = TeamManager.instance().createTaskWithAssignmentDelivery(
+                    input.teamName(), input.agentId(), input.description(), input.assigneeId(),
+                    stableTaskId, created -> {
+                        ToolMessageContext.SendResult result;
+                        try {
+                            result = messageContext.sender().send(
+                                    messageContext.handoff(assignee, created.description()));
+                        } catch (RuntimeException invalidHandoff) {
+                            return false;
+                        }
+                        delivery.set(result);
+                        return result.outcome() == ToolMessageContext.Outcome.SENT
+                                || result.outcome() == ToolMessageContext.Outcome.DUPLICATE;
+                    });
+        } catch (RuntimeException rejected) {
+            ToolMessageContext.SendResult result = delivery.get();
+            if (result != null && result.outcome() != ToolMessageContext.Outcome.SENT
+                    && result.outcome() != ToolMessageContext.Outcome.DUPLICATE) {
+                return ToolOutput.fail(result.reasonCode());
+            }
+            return ToolOutput.fail(safeTaskFailure(rejected));
+        }
+
+        return taskCreated(task);
+    }
+
+    private ToolOutput taskCreated(TeamTask task) {
         return ToolOutput.ok("Task created: " + task.taskId() + " — " + task.description()
                 + " (assignee: " + task.assigneeId() + ")");
+    }
+
+    private String safeTaskFailure(RuntimeException failure) {
+        String message = failure.getMessage();
+        if (message != null && message.matches("[A-Z0-9_:-]{1,128}")) return message;
+        return "TASK_CREATE_CANONICAL_REJECTED";
     }
 
     private ToolOutput handleTaskList(Input input) {
@@ -190,21 +264,87 @@ public class TeamTool implements Tool<TeamTool.Input> {
                 + "\n  Objective: " + team.objective());
     }
 
-    private ToolOutput handleShutdownRequest(Input input) {
-        TeamManager.instance().requestShutdown(input.teamName(), input.agentId(),
-                input.message() != null ? input.message() : "No reason provided");
-        return ToolOutput.ok("Shutdown request sent for team '" + input.teamName() + "'");
+    private ToolOutput handleShutdownRequest(Input input, ToolContext context) {
+        if (context == null || context.messageContext() == null) {
+            return ToolOutput.fail("SHUTDOWN_REQUEST_CONTEXT_MISSING");
+        }
+        TeamState team = TeamManager.instance().getTeamState(input.teamName());
+        if (team == null) return ToolOutput.fail("TEAM_NOT_FOUND");
+
+        String reason = input.message() == null || input.message().isBlank()
+                ? "No reason provided" : input.message();
+        try {
+            AgentMessageEnvelope envelope = context.messageContext().question(
+                    new StableId(team.leadAgentId()), reason);
+            TeamManager.instance().requestShutdownWithCanonicalContext(
+                    input.teamName(), input.agentId(), envelope);
+            return ToolOutput.ok("Shutdown request sent for team '" + input.teamName() + "'");
+        } catch (RuntimeException failure) {
+            return ToolOutput.fail(safeShutdownFailure(failure));
+        }
     }
 
-    private ToolOutput handleShutdownApprove(Input input) {
-        TeamManager.instance().approveShutdown(input.teamName(), input.agentId());
-        return ToolOutput.ok("Team '" + input.teamName() + "' shutdown approved and disbanded.");
+    private String safeShutdownFailure(RuntimeException failure) {
+        String message = failure.getMessage();
+        return message != null && message.matches("[A-Z0-9_:-]{1,128}")
+                ? message : "SHUTDOWN_REQUEST_CANONICAL_REJECTED";
     }
 
-    private ToolOutput handleShutdownReject(Input input) {
-        TeamManager.instance().rejectShutdown(input.teamName(), input.agentId(),
-                input.message() != null ? input.message() : "No reason provided");
-        return ToolOutput.ok("Shutdown rejected for team '" + input.teamName() + "'");
+    private ToolOutput handleShutdownApprove(Input input, ToolContext context) {
+        if (context == null || context.messageContext() == null) {
+            return ToolOutput.fail("SHUTDOWN_APPROVAL_CONTEXT_MISSING");
+        }
+        if (input.targetId() == null || input.targetId().isBlank()) {
+            return ToolOutput.fail("SHUTDOWN_APPROVAL_REQUESTER_REQUIRED");
+        }
+        StableId requestMessageId = context.messageContext().causationId();
+        if (requestMessageId == null) {
+            return ToolOutput.fail("SHUTDOWN_APPROVAL_REQUEST_ID_REQUIRED");
+        }
+        try {
+            AgentMessageEnvelope approval = context.messageContext().answer(
+                    new StableId(input.targetId()), "ALLOW_ONCE");
+            TeamManager.instance().approveShutdownWithCanonicalContext(
+                    input.teamName(), input.agentId(), requestMessageId, approval);
+            return ToolOutput.ok("Team '" + input.teamName()
+                    + "' shutdown approved and disbanded.");
+        } catch (RuntimeException failure) {
+            return ToolOutput.fail(safeShutdownApprovalFailure(failure));
+        }
+    }
+
+    private String safeShutdownApprovalFailure(RuntimeException failure) {
+        String message = failure.getMessage();
+        return message != null && message.matches("[A-Z0-9_:-]{1,128}")
+                ? message : "SHUTDOWN_APPROVAL_CANONICAL_REJECTED";
+    }
+
+    private ToolOutput handleShutdownReject(Input input, ToolContext context) {
+        if (context == null || context.messageContext() == null) {
+            return ToolOutput.fail("SHUTDOWN_REJECTION_CONTEXT_MISSING");
+        }
+        if (input.targetId() == null || input.targetId().isBlank()) {
+            return ToolOutput.fail("SHUTDOWN_REJECTION_REQUESTER_REQUIRED");
+        }
+        StableId requestMessageId = context.messageContext().causationId();
+        if (requestMessageId == null) {
+            return ToolOutput.fail("SHUTDOWN_REJECTION_REQUEST_ID_REQUIRED");
+        }
+        try {
+            AgentMessageEnvelope rejection = context.messageContext().answer(
+                    new StableId(input.targetId()), "DENY");
+            TeamManager.instance().rejectShutdownWithCanonicalContext(
+                    input.teamName(), input.agentId(), requestMessageId, rejection);
+            return ToolOutput.ok("Shutdown rejected for team '" + input.teamName() + "'");
+        } catch (RuntimeException failure) {
+            return ToolOutput.fail(safeShutdownRejectionFailure(failure));
+        }
+    }
+
+    private String safeShutdownRejectionFailure(RuntimeException failure) {
+        String message = failure.getMessage();
+        return message != null && message.matches("[A-Z0-9_:-]{1,128}")
+                ? message : "SHUTDOWN_REJECTION_CANONICAL_REJECTED";
     }
 
     /**

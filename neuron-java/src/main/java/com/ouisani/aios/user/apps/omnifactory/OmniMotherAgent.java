@@ -9,6 +9,7 @@ import com.ouisani.aios.core.cost.GlobalIterationBudget;
 import com.ouisani.aios.core.dream.AutoDreamService;
 import com.ouisani.aios.core.hook.HookManager;
 import com.ouisani.aios.core.lsp.LspManager;
+import com.ouisani.aios.core.llm.LlmRateLimitException;
 import com.ouisani.aios.core.memory.MemoryDir;
 import com.ouisani.aios.core.memory.SelfKnowledgeIndex;
 import com.ouisani.aios.core.memory.SessionMemoryService;
@@ -86,7 +87,12 @@ public class OmniMotherAgent extends AbstractAgent {
 
     /** Dify 风格构造函数：DAG 引擎按节点级调度时使用 */
     public OmniMotherAgent(WorkflowNode node, WorkflowContext context) {
-        super("Omni-Mother", ProcessPriority.REALTIME, 100000);
+        this(node, context, "Omni-Mother");
+    }
+
+    /** Canonical Run identity used by the WorkflowEngine compatibility leaf. */
+    public OmniMotherAgent(WorkflowNode node, WorkflowContext context, String agentId) {
+        super(agentId, ProcessPriority.REALTIME, 100000);
         this.manifest = new WorkflowManifest(
                 context.getWorkflowId() + "_" + node.instanceId(),
                 List.of(node), List.of(), List.of(), node.executor());
@@ -177,6 +183,11 @@ public class OmniMotherAgent extends AbstractAgent {
         //  Phase 0.5: 技能按需加载（借鉴 Langflow lazy_load）
         // ════════════════════════════════════════════════════════════════
         loadSkillsOnDemand();
+        // 母体自己的 QueryEngine 会在每个节点开始时强制读取这两个
+        // 上下文文件。此前 ACTIVE_ROLES.md 只在子 Agent 启动后生成，
+        // ACTIVE_SKILLS.md 在没有匹配技能时甚至不会生成，导致母体
+        // 反复 file_read 失败并转而请求 human_response。
+        prepareMotherContextFiles();
 
         // ════════════════════════════════════════════════════════════════
         //  Phase 1: The Forge Loop — 动态 N 节点量产
@@ -293,6 +304,12 @@ public class OmniMotherAgent extends AbstractAgent {
                     ));
 
                 } catch (Exception e) {
+                    LlmRateLimitException limited = LlmRateLimitException.find(e);
+                    if (limited != null) {
+                        log.warn("[OmniMother] onStart 节点 {} 命中 429 熔断，立即停止造物循环",
+                                node.instanceId());
+                        throw limited;
+                    }
                     lastNodeError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                     log.error("[OmniMother] onStart 节点 {} 执行异常 (尝试 {}/{}): {}",
                             node.instanceId(), attempt, MAX_SELF_HEAL_RETRIES, lastNodeError);
@@ -432,7 +449,22 @@ public class OmniMotherAgent extends AbstractAgent {
     // ════════════════════════════════════════════════════════════════
 
     /** 自愈最大重试次数（per-node） */
-    private static final int MAX_SELF_HEAL_RETRIES = 3;
+    private static final int MAX_SELF_HEAL_RETRIES = configuredSelfHealAttempts();
+    private static final int WORKFLOW_TOOL_ROUNDS = configuredToolRounds();
+
+    private static int configuredSelfHealAttempts() {
+        String value = System.getProperty("aios.workflow.selfHealAttempts");
+        if (value == null || value.isBlank()) value = System.getenv("AIOS_WORKFLOW_SELF_HEAL_ATTEMPTS");
+        try { return Math.max(1, Math.min(3, Integer.parseInt(value))); }
+        catch (Exception ignored) { return 1; }
+    }
+
+    private static int configuredToolRounds() {
+        String value = System.getProperty("aios.workflow.maxToolRounds");
+        if (value == null || value.isBlank()) value = System.getenv("AIOS_WORKFLOW_MAX_TOOL_ROUNDS");
+        try { return Math.max(8, Math.min(12, Integer.parseInt(value))); }
+        catch (Exception ignored) { return 10; }
+    }
 
     /**
      * 全局迭代预算帽 — 任务级 LLM 调用次数熔断（借鉴 SoA max_iters）。
@@ -629,6 +661,13 @@ public class OmniMotherAgent extends AbstractAgent {
                 payload.completionReceipt().complete(null);
 
             } catch (Exception e) {
+                LlmRateLimitException limited = LlmRateLimitException.find(e);
+                if (limited != null) {
+                    log.warn("[OmniMother] 节点 {} 命中全局 429 熔断，直接暂停，不进入自愈",
+                            payload.node().instanceId());
+                    payload.completionReceipt().completeExceptionally(limited);
+                    return;
+                }
                 log.warn("[OmniMother] 尝试 {}/{} 失败: {}", currentAttempt, MAX_SELF_HEAL_RETRIES, e.getMessage());
                 lastErrorTrace = e.getMessage() != null ? e.getMessage() : e.toString();
 
@@ -707,8 +746,10 @@ public class OmniMotherAgent extends AbstractAgent {
         com.ouisani.aios.core.permission.PermissionProfile overnightProfile =
                 com.ouisani.aios.core.overnight.OvernightRunner.getCurrentPermissionProfile();
         this.queryEngine = overnightProfile != null
-                ? new QueryEngine(sdk, this.agentId, workingDir, motherTools, overnightProfile)
-                : new QueryEngine(sdk, this.agentId, workingDir, motherTools);
+                ? new QueryEngine(sdk, this.agentId, workingDir, motherTools, overnightProfile,
+                        false, WORKFLOW_TOOL_ROUNDS)
+                : new QueryEngine(sdk, this.agentId, workingDir, motherTools,
+                        false, WORKFLOW_TOOL_ROUNDS);
 
         // ── 2. SessionMemory — 会话记忆 ──
         this.sessionMemory = new SessionMemoryService.SessionMemory();
@@ -781,18 +822,13 @@ public class OmniMotherAgent extends AbstractAgent {
      */
     private List<Tool<? extends ToolInput>> buildMotherToolList() {
         List<Tool<? extends ToolInput>> tools = new ArrayList<>();
+        // 单节点造物只需文件读写、搜索和可控命令执行。不再把浏览器、MCP、
+        // 人工审批、多 Agent 等全局工具的描述塞入每一轮 prompt。
+        for (String name : List.of("file_read", "file_write", "file_edit", "bash", "grep", "glob")) {
+            ToolRegistry.instance().get(name).ifPresent(tools::add);
+        }
         tools.add(new com.ouisani.aios.user.apps.omnifactory.tools.TodoWriteTool());
-        tools.add(new com.ouisani.aios.user.apps.omnifactory.tools.NotebookEditTool());
-        tools.add(new com.ouisani.aios.user.apps.omnifactory.tools.PlanModeTool());
-        tools.add(new com.ouisani.aios.user.apps.omnifactory.tools.TaskTool());
-        tools.add(new com.ouisani.aios.user.apps.omnifactory.tools.SkillTool());
-        tools.add(new com.ouisani.aios.operator.tools.HashlineReadTool());
-        tools.add(new com.ouisani.aios.operator.tools.HashlineEditTool());
-        tools.add(new com.ouisani.aios.operator.tools.AstSearchTool());
-        tools.add(new com.ouisani.aios.operator.tools.AstRewriteTool());
-        tools.add(new com.ouisani.aios.operator.tools.TeamTool());
-        System.out.println("[Mother Agent] 10 个专属认知工具已挂载 (TodoWrite, NotebookEdit, PlanMode, Task, Skill, HashlineRead, HashlineEdit, AstSearch, AstRewrite, Team)");
-        log.info("[Mother Agent] 专属认知工具已挂载: TodoWrite, NotebookEdit, PlanMode, Task, Skill, HashlineRead, HashlineEdit, AstSearch, AstRewrite, Team");
+        log.info("[Mother Agent] 节点最小工具集已挂载: {}", tools.stream().map(Tool::name).toList());
         return tools;
     }
 
@@ -817,7 +853,13 @@ public class OmniMotherAgent extends AbstractAgent {
             if (matchedSkills.isEmpty()) {
                 // 没有匹配到技能，回退到全量加载（保持兼容）
                 log.info("[OmniMother] SkillIndex 未匹配到相关技能，回退到全量加载 ACTIVE_SKILLS.md");
-                return; // AiosAppManager 会处理全量加载
+                // AiosAppManager 只会在母体锻造完成、子 Agent 启动时生成
+                // ACTIVE_SKILLS.md；母体自己的 QueryEngine 需要立即可读。
+                sdk.writeFile(this.agentId, "/factory/ACTIVE_SKILLS.md",
+                        "# Active Skills\n\n"
+                                + "本次任务没有匹配到按需技能。请优先使用内置工具；"
+                                + "如需查看完整技能注册表，请读取 /shared/skills/MANIFEST.md。\n");
+                return;
             }
 
             StringBuilder skillContent = new StringBuilder("# Active Skills (按需加载)\n\n");
@@ -834,6 +876,56 @@ public class OmniMotherAgent extends AbstractAgent {
     }
 
     /**
+     * 在母体 QueryEngine 启动前准备自治 SWE 提示词强制读取的上下文文件。
+     */
+    private void prepareMotherContextFiles() {
+        try {
+            String skillsPath = "/factory/ACTIVE_SKILLS.md";
+            // 按需加载成功时文件已经写入；这里只在技能目录异常或兜底
+            // 路径没有落盘时再补一份，避免覆盖按需裁剪内容。
+            if (!sdk.fileExists(this.agentId, skillsPath)) {
+                sdk.writeFile(this.agentId, skillsPath,
+                        "# Active Skills\n\n"
+                                + "当前任务未生成按需技能清单。请读取 /shared/skills/MANIFEST.md "
+                                + "查看可用技能。\n");
+            }
+
+            StringBuilder roles = new StringBuilder("# Active Roles\n\n");
+            List<String> requestedRoles = manifest.enabledRoles();
+            if (requestedRoles == null || requestedRoles.isEmpty()) {
+                roles.append("本次任务未指定角色卡，请按系统提示中的默认工程角色执行。\n");
+            } else {
+                String rolesDir = com.ouisani.aios.core.config.AiosPaths.rolesDir();
+                int loaded = 0;
+                for (String role : requestedRoles) {
+                    if (role == null || role.isBlank()) continue;
+                    try {
+                        java.nio.file.Path rolePath = java.nio.file.Path.of(rolesDir, role + ".yaml");
+                        if (java.nio.file.Files.isRegularFile(rolePath)) {
+                            roles.append("---\n# Role: ").append(role).append("\n")
+                                    .append(java.nio.file.Files.readString(rolePath).trim())
+                                    .append("\n\n");
+                            loaded++;
+                        } else {
+                            roles.append("[WARN] 角色卡未找到: ").append(role).append(".yaml\n\n");
+                        }
+                    } catch (Exception e) {
+                        roles.append("[WARN] 角色卡读取失败: ").append(role)
+                                .append(" (").append(e.getMessage()).append(")\n\n");
+                    }
+                }
+                roles.append("---\n已激活 ").append(loaded).append(" 个工程角色。\n");
+            }
+            sdk.writeFile(this.agentId, "/factory/ACTIVE_ROLES.md", roles.toString());
+            log.info("[OmniMother] 母体上下文文件已准备: ACTIVE_SKILLS.md, ACTIVE_ROLES.md");
+        } catch (Exception e) {
+            // 文件准备失败不应让整个工作流崩溃；QueryEngine 仍可依靠
+            // 提示词中的内置规则继续执行。
+            log.warn("[OmniMother] 母体上下文文件准备失败（非致命）: {}", e.getMessage());
+        }
+    }
+
+    /**
      * 构建自治 SWE Prompt — 赋予大模型 Claude Code 级别的自治能力。
      * <p>
      * 大模型将自主使用 file_write、bash、file_edit 等工具，
@@ -841,6 +933,12 @@ public class OmniMotherAgent extends AbstractAgent {
      * 只有当测试通过后，才回复 NODE_VERIFIED_AND_READY。
      */
     private String buildCodePrompt(WorkflowNode node, String searchContext) {
+        // Workflow nodes use a compact, node-scoped prompt by default.  The old
+        // orchestration manifesto remains available behind an opt-out while
+        // deployments migrate, but is no longer repeated on every LLM round.
+        if (!Boolean.getBoolean("aios.workflow.legacyLongPrompt")) {
+            return buildCompactCodePrompt(node, searchContext);
+        }
         // 加载 CLAUDE.md 作为额外上下文
         String claudeMdContext = ClaudeMdLoader.formatAsPrompt(ClaudeMdLoader.loadAll(workingDir));
 
@@ -961,6 +1059,42 @@ public class OmniMotherAgent extends AbstractAgent {
             prompt.append("\n\n").append(carryover);
         }
         return prompt.toString();
+    }
+
+    private String buildCompactCodePrompt(WorkflowNode node, String searchContext) {
+        StringBuilder prompt = new StringBuilder(4_096);
+        prompt.append("你是 AIOS 工作流的单节点实现 Agent。\n")
+                .append("节点 ID: ").append(node.instanceId()).append('\n')
+                .append("节点职责: ").append(node.role()).append("\n\n")
+                .append("只实现这一个节点，不生成其他节点、run_all.sh 或 orchestrator.py。\n")
+                .append("使用 file_write 创建 /factory/").append(node.instanceId()).append(".py；")
+                .append("继承 BaseAgent 并实现 process_data(self, data)。\n")
+                .append("用 bash 执行 python3 /factory/").append(node.instanceId())
+                .append(".py 验证；如果失败，使用 file_edit 修复。\n")
+                .append("命令必须非交互，不得使用 sudo。中间文件放 /factory/，交付物放 /shared/outputs/。\n")
+                .append("每个脚本至少输出一个明确的成功/失败标记。\n")
+                .append("只有验证成功后，才返回纯文本 NODE_VERIFIED_AND_READY。\n");
+
+        String references = truncatePromptPart(searchContext, 4_000);
+        if (!references.isBlank()) {
+            prompt.append("\n参考资料：\n").append(references).append('\n');
+        }
+        String projectRules = truncatePromptPart(
+                ClaudeMdLoader.formatAsPrompt(ClaudeMdLoader.loadAll(workingDir)), 4_000);
+        if (!projectRules.isBlank()) {
+            prompt.append("\n项目约束：\n").append(projectRules).append('\n');
+        }
+        String carryover = context == null ? "" : truncatePromptPart(context.renderCarryoverState(), 3_000);
+        if (!carryover.isBlank()) {
+            prompt.append("\n已有工作流上下文：\n").append(carryover).append('\n');
+        }
+        return prompt.toString();
+    }
+
+    private static String truncatePromptPart(String value, int maxChars) {
+        if (value == null || value.isBlank()) return "";
+        if (value.length() <= maxChars) return value;
+        return value.substring(0, maxChars) + "\n...[context truncated]";
     }
 
     private long estimateTokensFromHistory() {

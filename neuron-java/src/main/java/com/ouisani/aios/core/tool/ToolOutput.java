@@ -20,6 +20,18 @@ public interface ToolOutput {
     String toText();
 
     /**
+     * Whether the returned text contains a credential or another value that
+     * must not be copied into an action ledger or audit summary.
+     *
+     * <p>The value is still available to the immediate, authorized caller;
+     * the durable execution boundary uses this marker to retain only a safe
+     * summary.</p>
+     */
+    default boolean sensitive() {
+        return false;
+    }
+
+    /**
      * 创建一个成功的的结果。
      */
     static ToolOutput ok(String text) {

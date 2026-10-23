@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -23,21 +24,29 @@ import java.util.concurrent.TimeUnit;
  *   <li>非零退出码不抛异常，由调用方判断 {@link CommandResult#exitCode()}</li>
  * </ul>
  * <p>
- * <b>单例</b>：无状态，{@link #INSTANCE} 全局共享。
+ * <b>兼容单例</b>：{@link #INSTANCE} 仅供尚未迁移的旧调用方使用。它的
+ * {@link #run(List, Map, File, long)} 入口现在固定拒绝，不会产生 Process；新的
+ * 调用方必须通过 {@link GovernedCommandTool} 进入 {@link #runGoverned}。
  *
  * @see CommandRunner
  */
-public final class DefaultCommandRunner implements CommandRunner {
+public final class DefaultCommandRunner implements GovernedCommandRunner {
 
     private static final Logger log = LoggerFactory.getLogger(DefaultCommandRunner.class);
 
-    /** 单例（无状态，全局共享）。 */
-    public static final DefaultCommandRunner INSTANCE = new DefaultCommandRunner();
+    /** 兼容实例；旧调用方通过 raw run 会得到固定拒绝。 */
+    public static final DefaultCommandRunner INSTANCE =
+            new DefaultCommandRunner(DefaultCommandRunner::startNativeProcess);
 
     /** stdout/stderr 合并后的最大长度，超出截断。 */
     private static final int MAX_OUTPUT_LENGTH = 1_000_000;
 
-    private DefaultCommandRunner() {}
+    private final ProcessStarter processStarter;
+
+    DefaultCommandRunner(ProcessStarter processStarter) {
+        this.processStarter = processStarter == null
+                ? DefaultCommandRunner::startNativeProcess : processStarter;
+    }
 
     @Override
     public CommandResult run(List<String> command, Map<String, String> env,
@@ -46,34 +55,48 @@ public final class DefaultCommandRunner implements CommandRunner {
             return new CommandResult(-1, "", "empty command", false);
         }
 
+        // The old interface remains source-compatible, but cannot cross the
+        // native-process boundary.  This is deliberately before shell
+        // resolution, environment handling, or ProcessBuilder creation.
+        return new CommandResult(-1, "", "remote_command_requires_governed_executor", false);
+    }
+
+    /**
+     * Execute one command after the canonical governed tool has authorized it.
+     * The opaque token is consumed before any executable resolution or process
+     * creation and cannot be reused for another native process.
+     */
+    public CommandResult runGoverned(List<String> command, Map<String, String> env,
+                                     File workingDir, long timeoutSeconds,
+                                     com.ouisani.aios.core.action.GovernedExecutionToken token) {
+        if (command == null || command.isEmpty()) {
+            return new CommandResult(-1, "", "empty command", false);
+        }
+        if (token == null || !token.consume()) {
+            return new CommandResult(-1, "", "remote_command_requires_governed_executor", false);
+        }
+        return runInternal(command, env, workingDir, timeoutSeconds);
+    }
+
+    private CommandResult runInternal(List<String> command, Map<String, String> env,
+                                      File workingDir, long timeoutSeconds) {
+
         List<String> resolvedCommand = new ArrayList<>(command);
-        if (resolvedCommand.get(0).equalsIgnoreCase("bash")
-                || resolvedCommand.get(0).equalsIgnoreCase("sh")) {
+        if (resolvedCommand.getFirst() != null
+                && (resolvedCommand.getFirst().equalsIgnoreCase("bash")
+                || resolvedCommand.getFirst().equalsIgnoreCase("sh"))) {
             resolvedCommand.set(0,
                     com.ouisani.aios.core.sandbox.ShellExecutableResolver.resolve(resolvedCommand.get(0)));
-        }
-        ProcessBuilder pb = new ProcessBuilder(resolvedCommand);
-        if (!resolvedCommand.isEmpty()) {
-            com.ouisani.aios.core.sandbox.ShellExecutableResolver.configureEnvironment(
-                    pb, resolvedCommand.get(0));
-        }
-        pb.redirectErrorStream(true);
-        if (workingDir != null) {
-            pb.directory(workingDir);
-        }
-        if (env != null && !env.isEmpty()) {
-            Map<String, String> pbEnv = pb.environment();
-            pbEnv.putAll(env);
         }
 
         long start = System.currentTimeMillis();
         Process process;
         try {
-            process = pb.start();
+            process = processStarter.start(List.copyOf(resolvedCommand), env, workingDir);
         } catch (Exception e) {
-            log.warn("[DefaultCommandRunner] 启动失败: cmd={}, err={}",
-                    String.join(" ", command), e.getMessage());
-            return new CommandResult(-1, "", "spawn failed: " + e.getMessage(), false);
+            log.warn("[DefaultCommandRunner] reason=spawn_failed executable={} argc={}",
+                    safeExecutable(resolvedCommand), resolvedCommand.size());
+            return new CommandResult(-1, "", "spawn_failed", false);
         }
 
         // 在独立线程中异步排空 stdout —— 否则 readLine() 会阻塞到进程退出，
@@ -90,10 +113,10 @@ public final class DefaultCommandRunner implements CommandRunner {
                     }
                 }
             } catch (Exception e) {
-                log.warn("[DefaultCommandRunner] 读 stdout 异常: cmd={}, err={}",
-                        String.join(" ", command), e.getMessage());
+                log.warn("[DefaultCommandRunner] reason=output_read_failed executable={} argc={}",
+                        safeExecutable(resolvedCommand), resolvedCommand.size());
             }
-        }, "aios-cmd-drain-" + Integer.toHexString(command.hashCode()));
+        }, "aios-cmd-drain");
         drainThread.setDaemon(true);
         drainThread.start();
 
@@ -110,15 +133,15 @@ public final class DefaultCommandRunner implements CommandRunner {
             process.destroyForcibly();
             joinQuietly(drainThread);
             return new CommandResult(-1, output.toString(),
-                    "interrupted: " + e.getMessage(), false);
+                    "interrupted", false);
         }
 
         if (!finished) {
             process.destroyForcibly();
             joinQuietly(drainThread);
             long elapsed = System.currentTimeMillis() - start;
-            log.warn("[DefaultCommandRunner] 超时 ({}ms): cmd={}",
-                    elapsed, String.join(" ", command));
+            log.warn("[DefaultCommandRunner] reason=timeout elapsedMs={} executable={} argc={}",
+                    elapsed, safeExecutable(resolvedCommand), resolvedCommand.size());
             return CommandResult.timeout();
         }
 
@@ -130,6 +153,29 @@ public final class DefaultCommandRunner implements CommandRunner {
         // 由于 redirectErrorStream(true)，combined 包含 stdout+stderr
         // 此处简化：全部作为 stdout 返回（stderr 留空），调用方按退出码判定
         return new CommandResult(exitCode, combined, "", false);
+    }
+
+    private static String safeExecutable(List<String> command) {
+        if (command == null || command.isEmpty() || command.getFirst() == null
+                || command.getFirst().isBlank()) return "<missing>";
+        return command.getFirst();
+    }
+
+    /** The only ProcessBuilder leaf for this runner. */
+    private static Process startNativeProcess(List<String> command, Map<String, String> env, File workingDir) throws IOException {
+        ProcessBuilder processBuilder = new ProcessBuilder(command);
+        com.ouisani.aios.core.sandbox.ShellExecutableResolver.configureEnvironment(
+                processBuilder, command.getFirst());
+        processBuilder.redirectErrorStream(true);
+        if (workingDir != null) processBuilder.directory(workingDir);
+        if (env != null && !env.isEmpty()) processBuilder.environment().putAll(env);
+        return processBuilder.start();
+    }
+
+    @FunctionalInterface
+    interface ProcessStarter {
+        Process start(List<String> command, Map<String, String> env,
+                      File workingDir) throws IOException;
     }
 
     /** 等 drain 线程结束，最多 2s（best-effort，避免测试挂死）。 */

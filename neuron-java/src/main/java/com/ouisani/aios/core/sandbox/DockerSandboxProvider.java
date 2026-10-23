@@ -1,5 +1,6 @@
 package com.ouisani.aios.core.sandbox;
 
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,13 +47,32 @@ public class DockerSandboxProvider implements SandboxProvider {
     private static final Object SECCOMP_LOCK = new Object();
 
     private final String dockerImage;
+    private final ProcessStarter processStarter;
+    private final SeccompProfileSupplier seccompProfileSupplier;
+    private final ScriptFileFactory scriptFileFactory;
 
     public DockerSandboxProvider() {
         this("python:3.10");
     }
 
     public DockerSandboxProvider(String dockerImage) {
+        this(dockerImage, DockerSandboxProvider::startNativeProcess,
+                DockerSandboxProvider::seccompProfilePath, Files::createTempFile);
+    }
+
+    DockerSandboxProvider(String dockerImage, ProcessStarter processStarter,
+                          SeccompProfileSupplier seccompProfileSupplier,
+                          ScriptFileFactory scriptFileFactory) {
+        if (dockerImage == null || dockerImage.isBlank()) {
+            throw new IllegalArgumentException("docker_image_required");
+        }
         this.dockerImage = dockerImage;
+        this.processStarter = processStarter == null
+                ? DockerSandboxProvider::startNativeProcess : processStarter;
+        this.seccompProfileSupplier = seccompProfileSupplier == null
+                ? DockerSandboxProvider::seccompProfilePath : seccompProfileSupplier;
+        this.scriptFileFactory = scriptFileFactory == null
+                ? Files::createTempFile : scriptFileFactory;
     }
 
     /**
@@ -88,6 +108,27 @@ public class DockerSandboxProvider implements SandboxProvider {
 
     @Override
     public String executeCode(String code, String entrypoint) throws Exception {
+        return "ERROR: docker_sandbox_requires_governed_executor";
+    }
+
+    /**
+     * Governed Docker execution entry.  The token is issued only after the
+     * canonical ActionGate/approval/digest and (when configured) durable
+     * Action Ledger claim.  It is consumed before creating the host script or
+     * starting Docker.
+     */
+    public String executeCodeGoverned(String code, String entrypoint,
+                                      GovernedExecutionToken governanceToken) throws Exception {
+        if (code == null || code.isBlank()) {
+            throw new IllegalArgumentException("docker_code_required");
+        }
+        if (governanceToken == null || !governanceToken.consume()) {
+            throw new SecurityException("docker_sandbox_requires_governed_executor");
+        }
+        return executeCodeInternal(code, entrypoint);
+    }
+
+    private String executeCodeInternal(String code, String entrypoint) throws Exception {
         log.info("[Cloud Sandbox] 正在为 Agent 启动物理 Docker 容器...");
         System.out.println("  ╔══════════════════════════════════════════════════════════════╗");
         System.out.printf("  ║  [Cloud Sandbox] Docker 镜像 : %s%n", dockerImage);
@@ -104,7 +145,7 @@ public class DockerSandboxProvider implements SandboxProvider {
 
         // 每次调用生成唯一临时脚本文件，避免固定路径的竞态与跨调用泄漏
         String suffix = (entrypoint != null && entrypoint.endsWith(".sh")) ? ".sh" : ".py";
-        Path scriptPath = Files.createTempFile("aios-script-", suffix);
+        Path scriptPath = scriptFileFactory.create("aios-script-", suffix);
         try {
             Files.writeString(scriptPath, code, StandardCharsets.UTF_8);
             log.debug("[Cloud Sandbox] 代码已写入临时文件 {}", scriptPath);
@@ -128,7 +169,7 @@ public class DockerSandboxProvider implements SandboxProvider {
             ));
 
             // seccomp profile（资源成功释放时追加；缺失则降级跳过）
-            Path seccomp = seccompProfilePath();
+            Path seccomp = seccompProfileSupplier.resolve();
             if (seccomp != null) {
                 int idx = command.indexOf("no-new-privileges");
                 command.add(idx + 1, "seccomp=" + seccomp.toAbsolutePath());
@@ -139,12 +180,9 @@ public class DockerSandboxProvider implements SandboxProvider {
             System.out.printf("  ├─ [Cloud Sandbox] CMD: %s%n", String.join(" ", command));
             System.out.println("  ├─ [Sandbox Security] 已启动隔离容器：cap-drop ALL + no-new-privileges + seccomp，网络关闭，资源硬限制。");
 
-            ProcessBuilder pb = new ProcessBuilder(command)
-                    .redirectErrorStream(true);
-
             Process process;
             try {
-                process = pb.start();
+                process = processStarter.start(List.copyOf(command));
             } catch (IOException e) {
                 log.error("[Cloud Sandbox] 启动 Docker 进程失败: {}", e.getMessage());
                 System.err.printf("  🚨 [Cloud Sandbox] Docker 执行失败: %s%n", e.getMessage());
@@ -192,5 +230,25 @@ public class DockerSandboxProvider implements SandboxProvider {
     @Override
     public String providerName() {
         return "Docker:" + dockerImage;
+    }
+
+    /** The only native ProcessBuilder leaf for Docker execution. */
+    private static Process startNativeProcess(List<String> command) throws IOException {
+        return new ProcessBuilder(command).redirectErrorStream(true).start();
+    }
+
+    @FunctionalInterface
+    interface ProcessStarter {
+        Process start(List<String> command) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface SeccompProfileSupplier {
+        Path resolve();
+    }
+
+    @FunctionalInterface
+    interface ScriptFileFactory {
+        Path create(String prefix, String suffix) throws IOException;
     }
 }

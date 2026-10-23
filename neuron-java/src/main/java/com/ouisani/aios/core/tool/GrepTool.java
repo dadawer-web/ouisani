@@ -50,6 +50,9 @@ public class GrepTool implements Tool<GrepTool.Input> {
 
     @Override
     public ToolOutput call(Input input, ToolContext context) {
+        if (context == null || !context.backend().isGoverned()) {
+            return ToolOutput.fail("shell_requires_governed_executor");
+        }
         try {
             // Build ripgrep command line — shell-quote pattern to avoid injection
             StringBuilder cmd = new StringBuilder("rg --no-heading --line-number --color=never --max-count=");

@@ -8,8 +8,6 @@ import com.ouisani.aios.core.tool.ToolOutput;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
@@ -82,16 +80,24 @@ public class HashlineEditTool implements Tool<HashlineEditTool.Input> {
     @Override
     public ToolOutput call(Input input, ToolContext context) {
         try {
+            if (context == null || !context.backend().isGoverned()) {
+                return ToolOutput.fail("file_mutation_requires_governed_executor");
+            }
             Path filePath = resolvePath(input.path(), context.workingDir());
-            if (!Files.exists(filePath)) {
+            if (!context.backend().file_exists(filePath.toString())) {
                 return ToolOutput.fail("File not found: " + filePath);
             }
 
-            String originalCode = Files.readString(filePath);
+            String originalCode = context.backend().read_file(filePath.toString());
+            if (originalCode == null) {
+                return ToolOutput.fail("File not readable: " + filePath);
+            }
             String updatedCode = HashlineEditor.applyEdit(originalCode, input.targetHash(), input.newContent());
 
             // 原子化写入硬盘
-            Files.writeString(filePath, updatedCode);
+            if (!context.backend().write_file(filePath.toString(), updatedCode)) {
+                return ToolOutput.fail("File mutation was denied by the governed backend");
+            }
 
             log.info("[HashlineEdit] File {} updated at hash [{}].", filePath.getFileName(), input.targetHash());
             return ToolOutput.ok("Success: File updated precisely at hash [" + input.targetHash()
@@ -101,8 +107,6 @@ public class HashlineEditTool implements Tool<HashlineEditTool.Input> {
             // 哈希不匹配 — 这个异常会被 OmniMotherAgent 的自愈循环捕获！
             log.warn("[HashlineEdit] 编辑失败: {}", e.getMessage());
             throw e; // 重新抛出，让自愈引擎处理
-        } catch (IOException e) {
-            return ToolOutput.fail("I/O error: " + e.getMessage());
         }
     }
 

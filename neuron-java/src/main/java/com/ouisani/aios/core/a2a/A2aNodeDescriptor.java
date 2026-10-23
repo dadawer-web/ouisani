@@ -11,6 +11,8 @@ public class A2aNodeDescriptor {
 
     private final String nodeId;
     private final String endpoint;       // WebSocket 或 HTTP 端点 URL
+    /** SecretRef key used to verify the remote node; never a secret value. */
+    private final String trustAnchorRef;
     private final Set<A2aProtocol.Capability> capabilities;
     private final Map<String, String> availableAgents; // agentId → agentRole
     private final Map<String, String> availableTools;  // toolName → toolDescription
@@ -18,8 +20,18 @@ public class A2aNodeDescriptor {
     private volatile long lastHeartbeat;
 
     public A2aNodeDescriptor(String nodeId, String endpoint) {
+        this(nodeId, endpoint, null);
+    }
+
+    /**
+     * Creates a node descriptor with an operator-approved trust anchor
+     * reference.  The reference is persisted and transported as metadata; its
+     * resolved credential never enters this object or a log message.
+     */
+    public A2aNodeDescriptor(String nodeId, String endpoint, String trustAnchorRef) {
         this.nodeId = nodeId;
         this.endpoint = endpoint;
+        this.trustAnchorRef = trustAnchorRef == null ? null : trustAnchorRef.trim();
         this.capabilities = new HashSet<>();
         this.availableAgents = new HashMap<>();
         this.availableTools = new HashMap<>();
@@ -30,6 +42,7 @@ public class A2aNodeDescriptor {
     // Getters and Setters
     public String getNodeId() { return nodeId; }
     public String getEndpoint() { return endpoint; }
+    public String getTrustAnchorRef() { return trustAnchorRef; }
     public Set<A2aProtocol.Capability> getCapabilities() { return Collections.unmodifiableSet(capabilities); }
     public Map<String, String> getAvailableAgents() { return Collections.unmodifiableMap(availableAgents); }
     public Map<String, String> getAvailableTools() { return Collections.unmodifiableMap(availableTools); }

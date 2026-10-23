@@ -4,6 +4,13 @@ import com.ouisani.aios.core.ProcessPriority;
 import com.ouisani.aios.core.TaskScheduler;
 import com.ouisani.aios.core.VfsManager;
 import com.ouisani.aios.core.cgroup.CgroupManager;
+import com.ouisani.aios.core.config.AiosPaths;
+import com.ouisani.aios.core.config.DefaultProductProfile;
+import com.ouisani.aios.core.config.NeuronConfig;
+import com.ouisani.aios.core.config.ProviderCredentialResolver;
+import com.ouisani.aios.core.config.ProviderRuntimeConfig;
+import com.ouisani.aios.core.config.RuntimeProfile;
+import com.ouisani.aios.core.config.StartupValidator;
 import com.ouisani.aios.core.llm.LlmRouter;
 import com.ouisani.aios.core.llm.LlmProvider;
 import com.ouisani.aios.core.mcp.McpServer;
@@ -259,6 +266,14 @@ public class AiosShell extends AbstractAgent {
      * TaskScheduler → LLM Router → VfsManager → CgroupManager → SyscallDispatcher → IntentRouter
      */
     public static void main(String[] args) {
+        NeuronConfig runtimeConfig = NeuronConfig.load(args);
+        StartupValidator.validate(runtimeConfig);
+        AiosPaths.configure(runtimeConfig);
+        System.out.print(StartupValidator.diagnostics(runtimeConfig));
+        boolean experimentalProfile = runtimeConfig.profile() == RuntimeProfile.EXPERIMENTAL;
+        boolean providerProfile = experimentalProfile
+                || runtimeConfig.profile() == RuntimeProfile.TEAM;
+
         System.out.println("\u001B[36m");
         System.out.println("   ___  _________  _____ ");
         System.out.println("  / _ \\/  _/ __ \\/ ___/ ");
@@ -269,7 +284,35 @@ public class AiosShell extends AbstractAgent {
         System.out.println();
 
         // ── 最小化内核初始化 ──
-        Map<String, String> env = loadDotEnv(Path.of(com.ouisani.aios.core.config.AiosPaths.envFile()));
+        // The default local product must not inherit credentials from a
+        // source checkout or a personal .env file.  Dotenv is an explicitly
+        // opt-in compatibility input even for experimental profile; normal
+        // provider configuration comes from the immutable NeuronConfig
+        // environment/config-file sources above.  This prevents a source
+        // checkout's personal .env from silently becoming a provider mount.
+        boolean dotenvCompat = experimentalProfile
+                && isTruthy(System.getenv("AIOS_DOTENV_COMPAT"));
+        Map<String, String> env = dotenvCompat
+                ? loadDotEnv(Path.of(AiosPaths.envFile()))
+                : Map.of();
+        if (experimentalProfile && !dotenvCompat) {
+            System.out.println("  ℹ dotenv 兼容读取已关闭；使用 AIOS_PROVIDER_* + SecretRef 配置 Provider");
+        } else if (dotenvCompat) {
+            System.out.println("  ⚠ 已启用弃用的 AIOS_DOTENV_COMPAT；请迁移到环境变量或 SecretRef");
+        }
+
+        // Resolve and validate the selected provider before starting any
+        // scheduler or application agent.  A configured but missing secret
+        // is a startup error, never a late warning after partial boot.
+        Map<String, String> providerEnvironment = new HashMap<>(System.getenv());
+        providerEnvironment.putAll(env);
+        ProviderRuntimeConfig provider = runtimeConfig.provider();
+        if (!env.isEmpty()) {
+            provider = ProviderRuntimeConfig.resolve(Map.of(), providerEnvironment, Map.of(),
+                    runtimeConfig.profile());
+        }
+        StartupValidator.validateResolved(runtimeConfig, provider, providerEnvironment);
+        String apiKey = ProviderCredentialResolver.resolve(provider, providerEnvironment).orElse("");
 
         // 1. TaskScheduler
         TaskScheduler scheduler = new TaskScheduler();
@@ -281,11 +324,14 @@ public class AiosShell extends AbstractAgent {
         // 2. LLM Router
         LlmRouter llmRouter = new LlmRouter();
         com.ouisani.aios.core.llm.LlmRouterHolder.set(llmRouter); // 全局持有，供 OperatorAgent 等组件访问
-        String apiKey = env.getOrDefault("OPENAI_API_KEY", System.getenv().getOrDefault("OPENAI_API_KEY", ""));
-        String baseUrl = env.getOrDefault("OPENAI_BASE_URL", System.getenv().getOrDefault("OPENAI_BASE_URL", "https://api.openai.com"));
-        String model = env.getOrDefault("OPENAI_MODEL", System.getenv().getOrDefault("OPENAI_MODEL", "gpt-4o-mini"));
+        // Provider configuration is loaded through the immutable runtime
+        // boundary.  Dotenv remains an explicit experimental compatibility
+        // input; it is merged only for this profile and its credential is
+        // resolved as a SecretRef, never printed or stored in NeuronConfig.
+        String baseUrl = provider.endpoint() == null ? "https://api.openai.com" : provider.endpoint();
+        String model = provider.model() == null ? "gpt-4o-mini" : provider.model();
 
-        if (!apiKey.isEmpty()) {
+        if (providerProfile && provider.configured() && !apiKey.isBlank()) {
             // 【安全修复】API Key 注册到 SecretVault，Agent 只拿句柄
             com.ouisani.aios.core.security.SecretVault.instance().registerSecret("llm", "openai", apiKey);
             OpenAiAdapter adapter = new OpenAiAdapter(apiKey, baseUrl, model);
@@ -304,8 +350,12 @@ public class AiosShell extends AbstractAgent {
             VfsManager.instance().configureLlmProvider(composite);
             System.out.printf("  ✓ LLM：%s @ %s（密钥 → 保管库句柄：%s）%n", model, baseUrl,
                     com.ouisani.aios.core.security.SecretVault.instance().getHandle("llm", "openai"));
+        } else if (providerProfile) {
+            System.out.println(provider.enabled()
+                    ? "  ⚠ Provider SecretRef 未解析 — LLM 不可用（不发出请求）"
+                    : "  ⚠ 未启用外部 Provider — LLM 不可用");
         } else {
-            System.out.println("  ⚠ 未设置 OPENAI_API_KEY — LLM 不可用");
+            System.out.println("  ✓ local profile 未装配外部 LLM");
         }
 
         // 2.1 Multimodal Provider — mimo-v2.5 等多模态模型（Computer Use 视觉理解）
@@ -313,62 +363,66 @@ public class AiosShell extends AbstractAgent {
         String mmBaseUrl = env.getOrDefault("MULTIMODAL_BASE_URL", System.getenv().getOrDefault("MULTIMODAL_BASE_URL", ""));
         String mmModel = env.getOrDefault("MULTIMODAL_MODEL", System.getenv().getOrDefault("MULTIMODAL_MODEL", ""));
 
-        if (!mmApiKey.isEmpty() && !mmBaseUrl.isEmpty() && !mmModel.isEmpty()) {
+        if (experimentalProfile && !mmApiKey.isEmpty() && !mmBaseUrl.isEmpty() && !mmModel.isEmpty()) {
             // 【安全修复】多模态 Key 注册到 SecretVault
             com.ouisani.aios.core.security.SecretVault.instance().registerSecret("llm", "multimodal", mmApiKey);
             OpenAiAdapter multimodalAdapter = new OpenAiAdapter(mmApiKey, mmBaseUrl, mmModel);
             llmRouter.registerProvider("multimodal", multimodalAdapter);
             System.out.printf("  ✓ 多模态：%s @ %s（密钥 → 保管库句柄：%s）%n", mmModel, mmBaseUrl,
                     com.ouisani.aios.core.security.SecretVault.instance().getHandle("llm", "multimodal"));
-        } else {
+        } else if (experimentalProfile) {
             System.out.println("  ⚠ 未配置 MULTIMODAL_* — Computer Use 视觉功能已禁用（截图无法理解）");
         }
 
         // 2.5 WebSearchTool — 注入 Serper API Key
         String serperKey = env.getOrDefault("SERPER_API_KEY", System.getenv().getOrDefault("SERPER_API_KEY", ""));
-        if (!serperKey.isBlank()) {
+        if (experimentalProfile && !serperKey.isBlank()) {
             // 【安全修复】Serper Key 注册到 SecretVault
             com.ouisani.aios.core.security.SecretVault.instance().registerSecret("search", "serper", serperKey);
             com.ouisani.aios.core.plugin.WebSearchTool.configureSerperApiKey(serperKey);
             System.out.println("  ✓ WebSearch：Serper API 已配置（密钥 → 保管库句柄："
                     + com.ouisani.aios.core.security.SecretVault.instance().getHandle("search", "serper") + ")");
-        } else {
+        } else if (experimentalProfile) {
             System.out.println("  ⚠ 未设置 SERPER_API_KEY — 网页搜索将尝试 Jina（在中国可能超时）");
         }
 
         // 3. VfsManager
-        VfsManager.instance().configureTaskScheduler(scheduler);
-        VfsManager.instance().init();
+        if (experimentalProfile) {
+            VfsManager.instance().configureTaskScheduler(scheduler);
+            VfsManager.instance().init();
 
-        // 注册 /factory/ 全局默认物理工作目录 — 仅作为兜底映射
-        // 实际工作流执行时会按 workflowId 注册专属映射，优先级高于此全局映射
-        String factoryPhysicalDir = com.ouisani.aios.core.config.AiosPaths.aiosHome() + "/workspaces/_default/factory";
-        try {
-            java.nio.file.Files.createDirectories(java.nio.file.Path.of(factoryPhysicalDir));
-        } catch (java.io.IOException e) {
-            System.err.println("  ⚠ 无法创建默认工厂目录: " + e.getMessage());
+            // 注册 /factory/ 全局默认物理工作目录 — 仅作为兜底映射
+            // 实际工作流执行时会按 workflowId 注册专属映射，优先级高于此全局映射
+            String factoryPhysicalDir = com.ouisani.aios.core.config.AiosPaths.aiosHome() + "/workspaces/_default/factory";
+            try {
+                java.nio.file.Files.createDirectories(java.nio.file.Path.of(factoryPhysicalDir));
+            } catch (java.io.IOException e) {
+                System.err.println("  ⚠ 无法创建默认工厂目录: " + e.getMessage());
+            }
+            VfsManager.instance().registerPhysicalWorkspace("/factory", factoryPhysicalDir);
+
+            System.out.println("  ✓ VfsManager 已初始化（/factory 默认映射 → " + factoryPhysicalDir + "）");
+        } else {
+            System.out.println("  ✓ VfsManager/物理工作区未装配（需显式 experimental profile）");
         }
-        VfsManager.instance().registerPhysicalWorkspace("/factory", factoryPhysicalDir);
-
-        System.out.println("  ✓ VfsManager 已初始化（/factory 默认映射 → " + factoryPhysicalDir + "）");
 
         // 4. CgroupManager
         CgroupManager.instance().init();
         System.out.println("  ✓ CgroupManager 已初始化");
 
         // 5. SyscallDispatcher + IntentRouter
-        if (!apiKey.isEmpty()) {
+        if (experimentalProfile && !apiKey.isEmpty()) {
             SyscallDispatcher.getInstance().configure(llmRouter, VfsManager.instance(), ObjectManager.instance());
             IntentRouter.getInstance().configure(llmRouter, SyscallDispatcher.getInstance());
             System.out.println("  ✓ SyscallDispatcher + IntentRouter 已配置");
         }
 
         // 6. SyscallServer (HTTP/WebSocket 网关 — 前端连接端口 8080)
-        int httpPort = Integer.parseInt(env.getOrDefault("AIOS_HTTP_PORT", "8080"));
-        McpServer mcpServer = new McpServer();
+        McpServer mcpServer = experimentalProfile ? new McpServer() : null;
         SyscallServer syscallServer = new SyscallServer(scheduler, mcpServer);
-        syscallServer.start(httpPort);
-        System.out.printf("  ✓ SyscallServer 已在端口 %d 启动（HTTP + WebSocket + SSE）%n", httpPort);
+        syscallServer.start(runtimeConfig);
+        System.out.printf("  ✓ SyscallServer 已在端口 %d 启动（HTTP + WebSocket + SSE）%n",
+                runtimeConfig.port());
 
         // 7. SystemMonitorDaemon (遥测心跳 — 每秒采集系统指标)
         com.ouisani.aios.core.telemetry.SystemMonitorDaemon.getInstance().configure(scheduler);
@@ -379,8 +433,12 @@ public class AiosShell extends AbstractAgent {
         com.ouisani.aios.core.lifecycle.HeartbeatScheduler.instance().start();
         System.out.println("  ✓ HeartbeatScheduler 已启动（由 SystemTick 驱动）");
 
-        // 9. ScienceMcpBootstrap (科研 MCP 网关 — paper-search: arXiv/PubMed/Crossref/Semantic Scholar 等 20+ 学术数据源)
-        com.ouisani.aios.user.init.ScienceMcpBootstrap.registerDefaults();
+        // 9. Research MCP is an explicit experimental module; it is not part of local/test defaults.
+        if (runtimeConfig.experimentalModules().contains("research")) {
+            com.ouisani.aios.user.init.ScienceMcpBootstrap.registerDefaults();
+        } else {
+            System.out.println("  ✓ Research MCP 未装配（需 experimental profile + research module）");
+        }
 
         System.out.println();
         System.out.println("欢迎使用 AIOS。自然语言输入意图，或使用 '/' 执行原生 Syscall。");
@@ -417,6 +475,10 @@ public class AiosShell extends AbstractAgent {
             if (input.isEmpty()) continue;
 
             try {
+                if (input.startsWith("/") && !experimentalProfile) {
+                    System.out.println("[拒绝] 当前 profile 未装配原生 Syscall；请显式选择 experimental。");
+                    continue;
+                }
                 if (input.startsWith("/")) {
                     String[] parts = input.substring(1).split(" ", 2);
                     String action = parts[0];
@@ -473,20 +535,16 @@ public class AiosShell extends AbstractAgent {
 
     private static Map<String, String> loadDotEnv(Path dotEnvPath) {
         Map<String, String> env = new HashMap<>();
-
-        // 优先加载项目根目录上层的 .env（/home/xmy/tryaios/.env）
-        Path parentEnv = Path.of(System.getProperty("user.dir")).getParent().resolve(".env");
-        if (Files.exists(parentEnv)) {
-            loadEnvFile(parentEnv, env);
-            System.out.println("  ✓ 已加载 .env：" + parentEnv);
-        }
-
-        // 再加载 aiosHome/.env（会覆盖上层同 key）
         if (Files.exists(dotEnvPath)) {
             loadEnvFile(dotEnvPath, env);
+            System.out.println("  ✓ 已加载显式 dotenv 兼容文件：" + dotEnvPath);
         }
-
         return env;
+    }
+
+    private static boolean isTruthy(String value) {
+        return "1".equals(value) || "true".equalsIgnoreCase(value)
+                || "yes".equalsIgnoreCase(value);
     }
 
     private static void loadEnvFile(Path path, Map<String, String> env) {

@@ -1,9 +1,10 @@
 package com.ouisani.aios.operator.secrets;
 
+import com.ouisani.aios.core.action.GovernedToolExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.*;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -15,13 +16,13 @@ import java.util.*;
  * <ul>
  *   <li>env: 从环境变量读取</li>
  *   <li>file: 从文件读取（支持 JSON Pointer 提取子值）</li>
- *   <li>exec: 执行命令获取输出</li>
+ *   <li>exec: 仅能通过 {@link SecretExecTool} 和 GovernedToolExecutor 获取输出</li>
  * </ul>
  * <p>
  * 安全约束：
  * <ul>
  *   <li>file 类型只允许读取受信目录下的文件</li>
- *   <li>exec 类型有 5 秒超时限制</li>
+ *   <li>旧 exec 解析入口固定拒绝；受治理叶子自行执行有界超时</li>
  *   <li>文件大小限制 1MB</li>
  * </ul>
  */
@@ -39,9 +40,6 @@ public class SecretRefResolver {
     /** 文件最大字节数 */
     private static final long MAX_FILE_BYTES = 1024 * 1024; // 1MB
 
-    /** 执行超时（毫秒） */
-    private static final long EXEC_TIMEOUT_MS = 5000;
-
     /**
      * 解析 SecretRef 的值。
      *
@@ -54,7 +52,12 @@ public class SecretRefResolver {
         return switch (ref.source()) {
             case "env" -> resolveEnv(ref, env);
             case "file" -> resolveFile(ref);
-            case "exec" -> resolveExec(ref);
+            // Arbitrary shell-backed secret resolution is not a configuration
+            // fallback.  Runtime callers must submit it as a canonical action
+            // through SecretExecTool/GovernedToolExecutor so the Action Ledger
+            // can claim it and preserve a non-secret audit summary.
+            case "exec" -> throw new SecretResolutionException(
+                    "secret_exec_requires_governed_executor", ref);
             default -> throw new SecretResolutionException("Unknown SecretRef source: " + ref.source(), ref);
         };
     }
@@ -99,33 +102,6 @@ public class SecretRefResolver {
             return Files.readString(filePath, StandardCharsets.UTF_8).trim();
         } catch (IOException e) {
             throw new SecretResolutionException("Failed to read file: " + e.getMessage(), ref, e);
-        }
-    }
-
-    // ── exec 解析 ──
-
-    private static String resolveExec(SecretRef ref) throws SecretResolutionException {
-        try {
-            ProcessBuilder pb = new ProcessBuilder("sh", "-c", ref.id());
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
-
-            boolean finished = process.waitFor(EXEC_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-                throw new SecretResolutionException("Exec timeout (" + EXEC_TIMEOUT_MS + "ms): " + ref.id(), ref);
-            }
-
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            int exitCode = process.exitValue();
-            if (exitCode != 0) {
-                throw new SecretResolutionException("Exec failed (exit " + exitCode + "): " + output, ref);
-            }
-            return output;
-        } catch (SecretResolutionException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new SecretResolutionException("Exec error: " + e.getMessage(), ref, e);
         }
     }
 

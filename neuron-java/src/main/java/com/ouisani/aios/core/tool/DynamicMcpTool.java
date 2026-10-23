@@ -1,6 +1,7 @@
 package com.ouisani.aios.core.tool;
 
-import com.ouisani.aios.core.mcp.McpClientRegistry;
+import com.ouisani.aios.core.mcp.GovernedMcpHttpTransport;
+import com.ouisani.aios.core.mcp.McpToolExecutionContext;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -8,7 +9,6 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
  * 动态 MCP 工具 — 将单个 MCP 服务器工具包装为带强类型 I/O 契约的 Tool。
@@ -50,6 +50,7 @@ public class DynamicMcpTool implements Tool<DynamicMcpTool.Input> {
     private final String inputSchemaJson;
     private final List<Port> inputPorts;
     private final List<Port> outputPorts;
+    private final GovernedMcpHttpTransport governedTransport;
 
     /**
      * 创建动态 MCP 工具。
@@ -60,6 +61,23 @@ public class DynamicMcpTool implements Tool<DynamicMcpTool.Input> {
      * @param inputSchemaJson 输入 schema（JSON Schema 格式字符串）
      */
     public DynamicMcpTool(String serverName, String toolName, String description, String inputSchemaJson) {
+        this(serverName, toolName, description, inputSchemaJson, null);
+    }
+
+    /**
+     * Creates a dynamic MCP tool with an explicitly fixed governed transport.
+     * The transport is bound when the tool is composed; it is never looked up
+     * from {@code McpClientRegistry} during {@link #call(Input, ToolContext)}.
+     *
+     * @param serverName       fixed MCP server name
+     * @param toolName         fixed MCP tool name
+     * @param description      tool description
+     * @param inputSchemaJson  input schema (JSON Schema string)
+     * @param governedTransport durable MCP governance facade for this server
+     */
+    public DynamicMcpTool(String serverName, String toolName, String description,
+                          String inputSchemaJson,
+                          GovernedMcpHttpTransport governedTransport) {
         this.serverName = serverName;
         this.toolName = toolName;
         this.fullToolName = "mcp__" + serverName + "__" + toolName;
@@ -67,6 +85,7 @@ public class DynamicMcpTool implements Tool<DynamicMcpTool.Input> {
         this.inputSchemaJson = inputSchemaJson != null ? inputSchemaJson : "{}";
         this.inputPorts = deriveInputPorts(this.inputSchemaJson);
         this.outputPorts = List.of(new Port("result", DataTypes.ANY, "MCP 工具返回结果"));
+        this.governedTransport = governedTransport;
     }
 
     /**
@@ -136,42 +155,43 @@ public class DynamicMcpTool implements Tool<DynamicMcpTool.Input> {
 
     @Override
     public ToolOutput call(Input input, ToolContext context) {
+        if (input == null) {
+            return ToolOutput.fail("MCP_DYNAMIC_INPUT_REQUIRED");
+        }
+        McpToolExecutionContext executionContext = context == null
+                ? null : context.mcpExecutionContext();
+        if (executionContext == null) {
+            log.warn("[DynamicMcpTool] reason=governance_context_required");
+            return ToolOutput.fail("MCP_DYNAMIC_GOVERNANCE_CONTEXT_REQUIRED");
+        }
+        if (governedTransport == null) {
+            log.warn("[DynamicMcpTool] reason=governed_transport_not_bound");
+            return ToolOutput.fail("MCP_DYNAMIC_GOVERNED_TRANSPORT_NOT_BOUND");
+        }
+
         try {
-            McpClientRegistry registry = McpClientRegistry.instance();
-
-            if (!registry.hasServer(serverName)) {
-                return ToolOutput.fail("MCP 服务器 '" + serverName + "' 未注册");
+            // The server and tool are fixed by construction.  Only the input
+            // object is supplied by the caller; the facade performs the
+            // canonical digest, gate, ledger and evidence checks.
+            String message = McpTool.toJsonRpcMessage(
+                    new McpTool.Input(serverName, toolName, input.arguments()),
+                    executionContext.action().actionId());
+            GovernedMcpHttpTransport.ExecutionResult result = governedTransport.execute(
+                    executionContext.action(), message, context,
+                    executionContext.permissionChecker(), executionContext.delegationContext(),
+                    executionContext.evidenceContext());
+            if (!result.success()) {
+                return ToolOutput.fail("MCP_DYNAMIC_GOVERNED_CALL_REJECTED:" + result.reasonCode());
             }
-
-            // 解析参数 JSON
-            Map<String, Object> argsMap;
-            try {
-                argsMap = MAPPER.readValue(input.arguments(),
-                        new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
-            } catch (Exception e) {
-                return ToolOutput.fail("参数 JSON 解析失败: " + e.getMessage());
-            }
-
-            log.info("[DynamicMcpTool] 调用 MCP 工具: server={}, tool={}", serverName, toolName);
-
-            Object result = registry.callTool(serverName, toolName, argsMap);
-
-            if (result == null) {
-                return ToolOutput.ok("MCP 工具调用完成，无返回值");
-            }
-
-            String resultText;
-            try {
-                resultText = MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(result);
-            } catch (Exception e) {
-                resultText = result.toString();
-            }
-
-            return ToolOutput.ok(resultText);
-
-        } catch (Exception e) {
-            log.error("[DynamicMcpTool] MCP 工具调用异常: tool={}", fullToolName, e);
-            return ToolOutput.fail("MCP 工具调用失败: " + e.getMessage());
+            return ToolOutput.ok(result.mcpResult().message());
+        } catch (IllegalArgumentException failure) {
+            log.warn("[DynamicMcpTool] reason=invalid_input class={}",
+                    failure.getClass().getSimpleName());
+            return ToolOutput.fail("MCP_DYNAMIC_INPUT_INVALID");
+        } catch (RuntimeException failure) {
+            log.warn("[DynamicMcpTool] reason=governed_call_failed class={}",
+                    failure.getClass().getSimpleName());
+            return ToolOutput.fail("MCP_DYNAMIC_GOVERNED_CALL_FAILED");
         }
     }
 

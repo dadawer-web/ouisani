@@ -7,13 +7,9 @@ import com.ouisani.aios.user.sdk.AbstractAgent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.*;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
+import java.util.Objects;
 
 /**
  * 外部 Agent 运行器 — 借鉴 OmniGent 的 Runner Pattern。
@@ -52,12 +48,32 @@ public class ExternalAgentRunner extends AbstractAgent {
 
     private final WorkflowNode node;
     private final WorkflowContext context;
+    private final ExternalAgentExecutionBoundary executionBoundary;
 
     public ExternalAgentRunner(WorkflowNode node, WorkflowContext context) {
-        super("external_" + node.instanceId() + "_" + System.currentTimeMillis(),
-                ProcessPriority.NORMAL, 100000);
-        this.node = node;
-        this.context = context;
+        this(node, context, "external_" + node.instanceId() + "_" + System.currentTimeMillis(),
+                ExternalAgentExecutionBoundary.failClosed());
+    }
+
+    /** Canonical Run identity used by the WorkflowEngine compatibility leaf. */
+    public ExternalAgentRunner(WorkflowNode node, WorkflowContext context, String agentId) {
+        this(node, context, agentId, ExternalAgentExecutionBoundary.failClosed());
+    }
+
+    /**
+     * Explicit execution boundary for a caller that has a complete canonical
+     * Action/Delegation/Policy/Approval context.  The source-compatible
+     * constructors intentionally inject a fail-closed boundary: an external
+     * CLI is an experimental Process side effect and must not be started by
+     * the legacy WorkflowEngine path without a composed governance service.
+     */
+    public ExternalAgentRunner(WorkflowNode node, WorkflowContext context, String agentId,
+                               ExternalAgentExecutionBoundary executionBoundary) {
+        super(agentId, ProcessPriority.NORMAL, 100000);
+        this.node = Objects.requireNonNull(node, "external agent node must not be null");
+        this.context = Objects.requireNonNull(context, "external agent context must not be null");
+        this.executionBoundary = Objects.requireNonNull(executionBoundary,
+                "external agent execution boundary must not be null");
     }
 
     @Override
@@ -83,14 +99,14 @@ public class ExternalAgentRunner extends AbstractAgent {
             // 2. 构建 prompt（解析 Dify 变量）
             String prompt = buildPrompt(taskNode, config);
 
-            // 3. 写入临时文件（避免 stdin 超长）
-            Path promptFile = writePromptFile(prompt, config);
-
-            // 4. 构建命令
-            String[] command = buildCommand(config, promptFile);
-
-            // 5. 执行外部 Agent
-            String output = executeExternalAgent(command, config);
+            // 3. The boundary owns prompt staging and Process creation.  The
+            // legacy constructors inject DENY, so no file or process side
+            // effect occurs until a canonical caller explicitly composes a
+            // governed boundary.
+            String output = executionBoundary.execute(new ExternalAgentExecutionBoundary.Request(
+                    config.agentType, config.command, config.workingDir, config.timeoutSeconds,
+                    config.envVars, config.outputFormat, config.usePromptFile,
+                    config.promptFileName, prompt));
 
             // 6. 解析输出并写入 WorkflowContext
             Map<String, Object> outputs = parseOutput(output, config);
@@ -244,121 +260,6 @@ public class ExternalAgentRunner extends AbstractAgent {
         }
 
         return prompt.toString();
-    }
-
-    /**
-     * 将 prompt 写入临时文件。
-     */
-    private Path writePromptFile(String prompt, ExternalAgentConfig config) throws IOException {
-        Path promptFile = Path.of(config.workingDir, config.promptFileName);
-        Files.createDirectories(promptFile.getParent());
-        Files.writeString(promptFile, prompt, StandardCharsets.UTF_8);
-        log.debug("[ExternalAgentRunner] Prompt 已写入: {} ({} chars)", promptFile, prompt.length());
-        return promptFile;
-    }
-
-    // ════════════════════════════════════════════════════════════════
-    //  命令构建
-    // ════════════════════════════════════════════════════════════════
-
-    /**
-     * 根据 Agent 类型构建执行命令。
-     */
-    private String[] buildCommand(ExternalAgentConfig config, Path promptFile) {
-        String agentType = config.agentType != null ? config.agentType : "custom";
-        String promptPath = promptFile.toString();
-
-        return switch (agentType) {
-            case "claude-code", "claude" -> new String[]{
-                    "claude", "--print", "--input-file", promptPath
-            };
-            case "codex" -> new String[]{
-                    "codex", "--quiet", "--input-file", promptPath
-            };
-            case "swe-agent" -> new String[]{
-                    "python3", "-m", "sweagent", "--config", "default", "--task", promptPath
-            };
-            case "aider" -> new String[]{
-                    "aider", "--message-file", promptPath, "--no-auto-commits"
-            };
-            default -> {
-                // custom 模式：直接使用用户提供的命令
-                if (config.command != null && !config.command.isBlank()) {
-                    // 替换 {prompt} 占位符
-                    String cmd = config.command.replace("{prompt}", promptPath);
-                    yield new String[]{"bash", "-c", cmd};
-                }
-                yield new String[]{"bash", "-c", "cat " + promptPath};
-            }
-        };
-    }
-
-    // ════════════════════════════════════════════════════════════════
-    //  执行外部 Agent
-    // ════════════════════════════════════════════════════════════════
-
-    /**
-     * 执行外部 Agent 进程并收集输出。
-     */
-    private String executeExternalAgent(String[] command, ExternalAgentConfig config) throws Exception {
-        log.info("[ExternalAgentRunner] 执行命令: {} (cwd={}, timeout={}s)",
-                String.join(" ", command), config.workingDir, config.timeoutSeconds);
-
-        ProcessBuilder pb = new ProcessBuilder(command);
-        pb.directory(new File(config.workingDir));
-        pb.redirectErrorStream(true);
-
-        // 注入环境变量
-        Map<String, String> env = pb.environment();
-        env.putAll(config.envVars);
-        // 非交互环境
-        env.put("DEBIAN_FRONTEND", "noninteractive");
-        env.put("TERM", "dumb");
-
-        Process process = pb.start();
-
-        // 读取输出
-        StringBuilder output = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                output.append(line).append("\n");
-                // 实时广播输出到 EventBus（供前端流式渲染）
-                if (output.length() <= MAX_OUTPUT_LENGTH) {
-                    try {
-                        com.ouisani.aios.core.network.EventBus.instance().broadcast(
-                            "agent.event",
-                            com.ouisani.aios.core.network.AiosEventSchema.textMessageContent(
-                                agentId, "", 0, line
-                            ).toJson()
-                        );
-                    } catch (Exception ignore) {}
-                }
-            }
-        }
-
-        // 等待完成
-        boolean finished = process.waitFor(config.timeoutSeconds, TimeUnit.SECONDS);
-        if (!finished) {
-            process.destroyForcibly();
-            throw new RuntimeException("外部 Agent 执行超时（" + config.timeoutSeconds + "秒）");
-        }
-
-        int exitCode = process.exitValue();
-        String result = output.toString();
-
-        // 截断
-        if (result.length() > MAX_OUTPUT_LENGTH) {
-            result = result.substring(0, MAX_OUTPUT_LENGTH) + "\n... [truncated at " + MAX_OUTPUT_LENGTH + " chars]";
-        }
-
-        if (exitCode != 0) {
-            log.warn("[ExternalAgentRunner] 外部 Agent 退出码非零: {} (exit={})", config.agentType, exitCode);
-            // 不抛异常，仍然返回输出（外部 Agent 可能返回非零退出码但有部分结果）
-        }
-
-        return result;
     }
 
     // ════════════════════════════════════════════════════════════════

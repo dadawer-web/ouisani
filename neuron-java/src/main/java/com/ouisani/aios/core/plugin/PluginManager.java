@@ -3,6 +3,7 @@ package com.ouisani.aios.core.plugin;
 import com.ouisani.aios.core.llm.LlmProvider;
 import com.ouisani.aios.core.llm.VectorMath;
 import com.ouisani.aios.core.mcp.McpClientRegistry;
+import com.ouisani.aios.core.mcp.McpDiscoveryExecutionContext;
 import com.ouisani.aios.core.sandbox.GraalWasmSandbox;
 import com.ouisani.aios.core.syscall.SyscallDispatcher;
 import org.slf4j.Logger;
@@ -74,8 +75,16 @@ public final class PluginManager {
 
     private GraalWasmSandbox sandbox;
     private LlmProvider llmProvider;
+    private final McpClientRegistry mcpRegistry;
 
-    private PluginManager() {}
+    private PluginManager() {
+        this(McpClientRegistry.instance());
+    }
+
+    /** Explicit MCP dependency for the canonical discovery seam and tests. */
+    PluginManager(McpClientRegistry mcpRegistry) {
+        this.mcpRegistry = Objects.requireNonNull(mcpRegistry, "MCP registry must not be null");
+    }
 
     // ════════════════════════════════════════════════════════════════
     //  Configuration
@@ -300,14 +309,39 @@ public final class PluginManager {
      * @param serverName the MCP server name
      */
     public void syncMcpTools(String serverName) {
-        McpClientRegistry mcp = McpClientRegistry.getInstance();
-        if (!mcp.hasServer(serverName)) {
-            log.warn("[PluginManager] MCP 服务器 '{}' 未注册", serverName);
+        log.warn("[PluginManager] reason=MCP_PLUGIN_SYNC_CANONICAL_CONTEXT_REQUIRED");
+    }
+
+    /**
+     * Canonical MCP discovery projection.  The context must already contain
+     * the Run, identity, delegation and Evidence scope; this manager only
+     * converts the bounded discovery DTO into its legacy search projection.
+     */
+    public void syncMcpTools(String serverName, McpDiscoveryExecutionContext context) {
+        if (serverName == null || serverName.isBlank()) {
+            log.warn("[PluginManager] reason=MCP_PLUGIN_SYNC_SERVER_INVALID");
+            return;
+        }
+        if (context == null || !serverName.equals(context.serverName())) {
+            log.warn("[PluginManager] reason=MCP_PLUGIN_SYNC_CANONICAL_CONTEXT_INVALID");
+            return;
+        }
+        if (!mcpRegistry.hasServer(serverName)) {
+            log.warn("[PluginManager] reason=MCP_PLUGIN_SYNC_SERVER_NOT_REGISTERED");
             return;
         }
 
         try {
-            Object toolsResult = mcp.listTools(serverName);
+            Object toolsResult = mcpRegistry.listToolsGoverned(serverName, context);
+            registerDiscoveredMcpTools(serverName, toolsResult);
+        } catch (Exception e) {
+            log.warn("[PluginManager] MCP canonical discovery failed: server={}, class={}",
+                    serverName, e.getClass().getSimpleName());
+        }
+    }
+
+    private void registerDiscoveredMcpTools(String serverName, Object toolsResult) {
+        try {
             // Parse the tools/list response and register each tool
             // The response format is: {"tools": [{"name": "...", "description": "...", "inputSchema": {...}}]}
             if (toolsResult instanceof Map) {
@@ -345,10 +379,7 @@ public final class PluginManager {
      * Sync tools from all registered MCP servers.
      */
     public void syncAllMcpTools() {
-        McpClientRegistry mcp = McpClientRegistry.getInstance();
-        for (String serverName : mcp.serverNames()) {
-            syncMcpTools(serverName);
-        }
+        log.warn("[PluginManager] reason=MCP_PLUGIN_SYNC_CANONICAL_CONTEXT_REQUIRED");
     }
 
     // ════════════════════════════════════════════════════════════════

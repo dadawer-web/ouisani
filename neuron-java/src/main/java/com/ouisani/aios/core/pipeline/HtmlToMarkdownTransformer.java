@@ -1,13 +1,22 @@
 package com.ouisani.aios.core.pipeline;
 
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.ActionGate;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
 import com.ouisani.aios.core.tool.HtmlToMarkdownTool;
+import com.ouisani.aios.core.permission.PermissionChecker;
 import com.ouisani.aios.core.tool.ToolContext;
+
+import java.util.UUID;
 
 /**
  * HTML→Markdown 转换器 — 借鉴 Firecrawl 的 deriveMarkdownFromHTML。
  * 使用 HtmlToMarkdownTool 进行转换。
  */
 public class HtmlToMarkdownTransformer implements ContentTransformer {
+
+    private final GovernedToolExecutor governedToolExecutor = new GovernedToolExecutor(
+            ActionGate.instance());
 
     @Override
     public String transform(String content, TransformContext context) {
@@ -27,9 +36,16 @@ public class HtmlToMarkdownTransformer implements ContentTransformer {
         HtmlToMarkdownTool.Input input = new HtmlToMarkdownTool.Input(content, onlyMain);
         ToolContext toolContext = new ToolContext(context.agentId(), context.sdk(), context.workingDir());
 
-        var result = tool.call(input, toolContext);
+        String agentId = context.agentId() == null || context.agentId().isBlank()
+                ? "legacy-content-pipeline" : context.agentId();
+        ActionEnvelope envelope = ActionEnvelope.forTool(
+                null, "content-pipeline", "transform-" + UUID.randomUUID(),
+                "content-transform", agentId, null, null, "html_to_markdown", 0,
+                "html_to_markdown", "read", "content", input.toJson());
+        GovernedToolExecutor.ExecutionResult result = governedToolExecutor.execute(
+                envelope, tool, input, toolContext, new PermissionChecker());
         if (result.success()) {
-            return result.toText();
+            return result.output().toText();
         }
         // 转换失败，返回原始内容
         return content;

@@ -10,6 +10,13 @@ import com.ouisani.aios.core.TaskScheduler;
 import com.ouisani.aios.core.ipc.SignalInterceptor;
 import com.ouisani.aios.core.llm.ComputeCore;
 import com.ouisani.aios.core.llm.LlmProvider;
+import com.ouisani.aios.core.llm.LlmCallGate;
+import com.ouisani.aios.core.llm.LlmRateLimitException;
+import com.ouisani.aios.core.llm.LlmUsage;
+import com.ouisani.aios.core.llm.LlmCallContext;
+import com.ouisani.aios.core.llm.ProviderCallContext;
+import com.ouisani.aios.core.llm.ProviderCircuitKey;
+import com.ouisani.aios.core.llm.ProviderFailureCategory;
 import com.ouisani.aios.core.llm.LlmProvider.ChatMessage;
 import com.ouisani.aios.core.llm.StreamCancellationHook;
 import com.ouisani.aios.core.llm.auth.AuthProfile;
@@ -21,13 +28,18 @@ import org.slf4j.LoggerFactory;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
@@ -65,6 +77,15 @@ public class OpenAiAdapter implements LlmProvider {
     private final String embeddingBaseUrl;
     /** Embedding 模型名称 */
     private final String embeddingModel;
+    /**
+     * 本地 deterministic embedding 只作为“未配置外部 embedding provider”的 local/test 行为。
+     * 一旦用户配置了 endpoint 或 key，provider 错误必须 fail closed，不能静默伪造向量。
+     */
+    private final boolean allowLocalEmbeddingFallback;
+    /** Durable provider/account/model circuit scope; it never contains the API key. */
+    private final ProviderCircuitKey circuitKey;
+    /** Provider response usage is the only source of token facts; no estimation. */
+    private final ThreadLocal<LlmUsage> lastUsage = new ThreadLocal<>();
 
     /**
      * 共享 HttpClient 连接池 — 按 baseUrl 隔离。
@@ -94,6 +115,9 @@ public class OpenAiAdapter implements LlmProvider {
         this.embeddingBaseUrl = normalizeBaseUrl(
                 System.getenv().getOrDefault("EMBEDDING_BASE_URL", ""));
         this.embeddingModel = System.getenv().getOrDefault("EMBEDDING_MODEL", "text-embedding-3-small");
+        this.allowLocalEmbeddingFallback = (this.embeddingApiKey == null || this.embeddingApiKey.isBlank())
+                && (System.getenv().getOrDefault("EMBEDDING_BASE_URL", "").isBlank());
+        this.circuitKey = circuitKeyFor(this.baseUrl, this.apiKey);
 
         log.info("OpenAiAdapter 已初始化: baseUrl={}, model={}, timeout={}s",
                 this.baseUrl, this.model, this.timeoutSeconds);
@@ -141,14 +165,19 @@ public class OpenAiAdapter implements LlmProvider {
 
     /**
      * 调用 Embedding API 将文本转换为向量。
-     * 如果 Embedding API 不可用或调用失败，降级为本地模拟向量。
+     * <p>
+     * 没有配置外部 embedding provider 时，local/test profile 才允许使用确定性本地向量。
+     * 外部 provider 一旦被配置，任何 HTTP、解析或认证失败都必须显式失败，不能把 mock
+     * 结果冒充真实成本/索引事实。
      */
     @Override
     public float[] embed(String text) {
         if (embeddingApiKey == null || embeddingApiKey.isBlank()) {
-            System.out.println("  [LLM Adapter] Using Mock Embedding for text: "
-                    + text.substring(0, Math.min(50, text.length())) + "...");
-            return mockEmbedLocal(text);
+            if (allowLocalEmbeddingFallback) {
+                log.info("Embedding provider 未配置，使用 local/test deterministic embedding");
+                return mockEmbedLocal(text);
+            }
+            throw new IllegalStateException("Embedding provider key is not configured");
         }
 
         try {
@@ -169,19 +198,21 @@ public class OpenAiAdapter implements LlmProvider {
             HttpResponse<String> response = getOrCreateClient(embeddingBaseUrl).send(request, HttpResponse.BodyHandlers.ofString());
 
             if (response.statusCode() != 200) {
-                log.error("Embedding API 返回 HTTP {}: {}", response.statusCode(),
-                        response.body().length() > 200 ? response.body().substring(0, 200) : response.body());
-                System.out.println("  [LLM Adapter] Embedding API failed (HTTP " + response.statusCode()
-                        + "), falling back to Mock Embedding");
-                return mockEmbedLocal(text);
+                String providerRequestId = providerRequestId(response);
+                log.warn("Embedding provider returned HTTP {}, requestId={}", response.statusCode(), providerRequestId);
+                if (allowLocalEmbeddingFallback) {
+                    return mockEmbedLocal(text);
+                }
+                throw new IllegalStateException("Embedding provider returned HTTP " + response.statusCode());
             }
 
             return parseEmbeddingResponse(response.body());
         } catch (Exception e) {
-            log.error("Embedding 请求失败: {}", e.getMessage());
-            System.out.println("  [LLM Adapter] Embedding 请求失败 (" + e.getMessage()
-                    + "), falling back to Mock Embedding");
-            return mockEmbedLocal(text);
+            log.warn("Embedding provider request failed: {}", e.getClass().getSimpleName());
+            if (allowLocalEmbeddingFallback) {
+                return mockEmbedLocal(text);
+            }
+            throw new IllegalStateException("Embedding provider request failed", e);
         }
     }
 
@@ -344,6 +375,7 @@ public class OpenAiAdapter implements LlmProvider {
                     profile.reportSuccess();
                     return result;
                 } catch (RuntimeException e) {
+                    if (LlmRateLimitException.find(e) != null) throw e;
                     if (e.getMessage() != null && (e.getMessage().contains("429")
                             || e.getMessage().contains("Too Many Requests")
                             || e.getMessage().contains("503")
@@ -391,6 +423,11 @@ public class OpenAiAdapter implements LlmProvider {
         JsonObject body = new JsonObject();
         body.addProperty("model", model);
         body.addProperty("stream", stream);
+        if (stream) {
+            JsonObject streamOptions = new JsonObject();
+            streamOptions.addProperty("include_usage", true);
+            body.add("stream_options", streamOptions);
+        }
 
         JsonArray msgArray = new JsonArray();
         if (systemPrompt != null && !systemPrompt.isBlank()) {
@@ -461,6 +498,7 @@ public class OpenAiAdapter implements LlmProvider {
      */
     private String executeStreamingRequest(String requestBaseUrl, String requestApiKey,
                                             String bodyStr, int msgCount, Consumer<String> onDelta) {
+        lastUsage.remove();
         final int MAX_TIMEOUT_RETRIES = 2;
         for (int attempt = 0; attempt <= MAX_TIMEOUT_RETRIES; attempt++) {
             HttpRequest request = HttpRequest.newBuilder()
@@ -472,7 +510,8 @@ public class OpenAiAdapter implements LlmProvider {
                     .POST(HttpRequest.BodyPublishers.ofString(bodyStr))
                     .build();
 
-            try {
+            ProviderCircuitKey callScope = circuitKeyFor(requestBaseUrl, requestApiKey);
+            try (LlmCallGate.Permit permit = LlmCallGate.acquire(callScope)) {
                 long startNanos = System.nanoTime();
                 HttpResponse<InputStream> response = getOrCreateClient(requestBaseUrl)
                         .send(request, HttpResponse.BodyHandlers.ofInputStream());
@@ -483,21 +522,33 @@ public class OpenAiAdapter implements LlmProvider {
                         byte[] errBytes = errStream.readAllBytes();
                         errorBody = new String(errBytes, StandardCharsets.UTF_8);
                     }
-                    String truncated = errorBody.length() > 300 ? errorBody.substring(0, 300) + "..." : errorBody;
                     int code = response.statusCode();
-                    // 429 / 503 速率限制：退避重试（单 key 场景下 profile 轮换无效，靠退避等 RPM 恢复）
-                    if ((code == 429 || code == 503) && attempt < MAX_TIMEOUT_RETRIES) {
+                    String providerRequestId = providerRequestId(response);
+                    ProviderFailureCategory category = ProviderFailureCategory.fromHttp(
+                            code, providerCode(errorBody), errorBody);
+                    if (category.opensCircuit()) {
+                        throw LlmCallGate.trip(callScope, code,
+                                response.headers().firstValue("Retry-After").orElse(null),
+                                providerRequestId, category, "HTTP_" + code,
+                                LlmCallContext.current().orElse(null));
+                    }
+                    LlmCallGate.observeFailure(callScope, category, null, providerRequestId,
+                            "HTTP_" + code, LlmCallContext.current().orElse(null));
+                    // 503 过载仍保留有界的短退避；429 不在此重试。
+                    if (code == 503 && attempt < MAX_TIMEOUT_RETRIES) {
                         long waitMs = (long) (2000 * Math.pow(2, attempt)); // 指数退避: 2s, 4s
-                        log.warn("[OpenAiAdapter] 流式请求命中速率限制 (HTTP {}, attempt {}/{}), {}ms 后退避重试... body={}",
-                                code, attempt + 1, MAX_TIMEOUT_RETRIES + 1, waitMs, truncated);
+                        log.warn("[OpenAiAdapter] 流式请求暂时失败 (HTTP {}, category={}, attempt {}/{}), {}ms 后退避重试",
+                                code, category, attempt + 1, MAX_TIMEOUT_RETRIES + 1, waitMs);
                         try { Thread.sleep(waitMs); } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                             throw new RuntimeException("LLM stream request interrupted during rate-limit backoff", ie);
                         }
                         continue;
                     }
-                    log.error("Stream API returned non-200: status={}, body={}", code, truncated);
-                    throw new RuntimeException("LLM stream request failed: HTTP " + code + ": " + truncated);
+                    log.error("Stream API returned non-200: status={}, category={}, requestId={}",
+                            code, category, providerRequestId == null ? "-" : providerRequestId);
+                    throw new RuntimeException("LLM stream request failed: HTTP " + code
+                            + " (" + category + ")");
                 }
 
                 // ── SSE 流解析 ──
@@ -522,6 +573,7 @@ public class OpenAiAdapter implements LlmProvider {
 
                         try {
                             JsonObject chunk = JsonParser.parseString(data).getAsJsonObject();
+                            captureUsage(chunk);
                             JsonArray choices = chunk.getAsJsonArray("choices");
                             if (choices == null || choices.isEmpty()) continue;
                             JsonObject delta = choices.get(0).getAsJsonObject().getAsJsonObject("delta");
@@ -568,6 +620,7 @@ public class OpenAiAdapter implements LlmProvider {
                     log.warn("[OpenAiAdapter] Stream returned empty response (msgCount={}), falling back to non-streaming", msgCount);
                     throw new RuntimeException("LLM stream returned empty response (possible non-streaming API)");
                 }
+                permit.success();
                 return fullResponse.toString();
 
             } catch (InterruptedException e) {
@@ -675,6 +728,7 @@ public class OpenAiAdapter implements LlmProvider {
                     profile.reportSuccess();
                     return result;
                 } catch (RuntimeException e) {
+                    if (LlmRateLimitException.find(e) != null) throw e;
                     if (e.getMessage() != null && (e.getMessage().contains("429")
                             || e.getMessage().contains("Too Many Requests")
                             || e.getMessage().contains("503")
@@ -714,6 +768,7 @@ public class OpenAiAdapter implements LlmProvider {
      * 每次重试前等待递增时间（3s, 6s），避免 LLM 服务短暂过载时立即失败。
      */
     private String executeHttpRequest(String requestBaseUrl, String requestApiKey, String bodyStr, int msgCount) {
+        lastUsage.remove();
         final int MAX_TIMEOUT_RETRIES = 2;
         for (int attempt = 0; attempt <= MAX_TIMEOUT_RETRIES; attempt++) {
             HttpRequest request = HttpRequest.newBuilder()
@@ -724,7 +779,8 @@ public class OpenAiAdapter implements LlmProvider {
                     .POST(HttpRequest.BodyPublishers.ofString(bodyStr))
                     .build();
 
-            try {
+            ProviderCircuitKey callScope = circuitKeyFor(requestBaseUrl, requestApiKey);
+            try (LlmCallGate.Permit permit = LlmCallGate.acquire(callScope)) {
                 long startNanos = System.nanoTime();
                 HttpResponse<String> response = getOrCreateClient(requestBaseUrl).send(request, HttpResponse.BodyHandlers.ofString());
                 long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
@@ -734,26 +790,39 @@ public class OpenAiAdapter implements LlmProvider {
                         + " latencyMs=" + elapsedMs + " msgCount=" + msgCount);
 
                 if (response.statusCode() != 200) {
-                    String errorBody = response.body().length() > 300
-                            ? response.body().substring(0, 300) + "..."
-                            : response.body();
+                    String errorBody = response.body();
                     int code = response.statusCode();
-                    // 429 / 503 速率限制：退避重试（指数退避 2s, 4s，等 RPM 恢复）
-                    if ((code == 429 || code == 503) && attempt < MAX_TIMEOUT_RETRIES) {
+                    String providerRequestId = providerRequestId(response);
+                    ProviderFailureCategory category = ProviderFailureCategory.fromHttp(
+                            code, providerCode(errorBody), errorBody);
+                    if (category.opensCircuit()) {
+                        throw LlmCallGate.trip(callScope, code,
+                                response.headers().firstValue("Retry-After").orElse(null),
+                                providerRequestId, category, "HTTP_" + code,
+                                LlmCallContext.current().orElse(null));
+                    }
+                    LlmCallGate.observeFailure(callScope, category, null, providerRequestId,
+                            "HTTP_" + code, LlmCallContext.current().orElse(null));
+                    // 503 过载仍保留有界的短退避；429 交由全局熔断。
+                    if (code == 503 && attempt < MAX_TIMEOUT_RETRIES) {
                         long waitMs = (long) (2000 * Math.pow(2, attempt));
-                        log.warn("[OpenAiAdapter] 请求命中速率限制 (HTTP {}, attempt {}/{}), {}ms 后退避重试... body={}",
-                                code, attempt + 1, MAX_TIMEOUT_RETRIES + 1, waitMs, errorBody);
+                        log.warn("[OpenAiAdapter] 请求暂时失败 (HTTP {}, category={}, attempt {}/{}), {}ms 后退避重试",
+                                code, category, attempt + 1, MAX_TIMEOUT_RETRIES + 1, waitMs);
                         try { Thread.sleep(waitMs); } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                             throw new RuntimeException("LLM request interrupted during rate-limit backoff", ie);
                         }
                         continue;
                     }
-                    log.error("API returned non-200: status={}, body={}", code, errorBody);
-                    throw new RuntimeException("LLM request failed: HTTP " + code + ": " + errorBody);
+                    log.error("API returned non-200: status={}, category={}, requestId={}",
+                            code, category, providerRequestId == null ? "-" : providerRequestId);
+                    throw new RuntimeException("LLM request failed: HTTP " + code
+                            + " (" + category + ")");
                 }
 
-                return parseResponse(response.body());
+                String result = parseResponse(response.body());
+                permit.success();
+                return result;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 log.warn("请求被中断");
@@ -798,12 +867,23 @@ public class OpenAiAdapter implements LlmProvider {
                     .GET()
                     .build();
 
-            HttpResponse<String> response = getOrCreateClient(embeddingBaseUrl).send(request, HttpResponse.BodyHandlers.ofString());
-            return response.statusCode() == 200 || response.statusCode() == 401;
+            // Availability probes the chat endpoint, not the optional
+            // embedding endpoint.  Using the embedding pool here made a
+            // correctly configured provider look unavailable whenever the
+            // embedding URL was unset or different.
+            HttpResponse<String> response = getOrCreateClient(baseUrl).send(request, HttpResponse.BodyHandlers.ofString());
+            // 401 is an authentication failure, not availability.  Returning true here
+            // would allow an unconfigured/invalid provider to look healthy to the runtime.
+            return response.statusCode() == 200;
         } catch (Exception e) {
             log.debug("可用性检查失败: {}", e.getMessage());
             return false;
         }
+    }
+
+    @Override
+    public Optional<LlmUsage> lastUsage() {
+        return Optional.ofNullable(lastUsage.get());
     }
 
     public String baseUrl() {
@@ -814,6 +894,11 @@ public class OpenAiAdapter implements LlmProvider {
         return model;
     }
 
+    @Override
+    public ProviderCircuitKey circuitKey() {
+        return circuitKey;
+    }
+
     public boolean hasApiKey() {
         return apiKey != null && !apiKey.isBlank();
     }
@@ -822,6 +907,7 @@ public class OpenAiAdapter implements LlmProvider {
     private String parseResponse(String responseBody) {
         try {
             JsonObject json = JsonParser.parseString(responseBody).getAsJsonObject();
+            captureUsage(json);
             String content = json.getAsJsonArray("choices")
                     .get(0).getAsJsonObject()
                     .getAsJsonObject("message")
@@ -830,9 +916,108 @@ public class OpenAiAdapter implements LlmProvider {
             log.debug("已收到响应（{} 字符）", content.length());
             return content;
         } catch (Exception e) {
-            log.error("JSON 解析错误: {} | body={}", e.getMessage(),
-                    responseBody.length() > 200 ? responseBody.substring(0, 200) + "..." : responseBody);
-            throw new RuntimeException("LLM response parse error: " + e.getMessage(), e);
+            // Provider responses may echo sensitive request material.  Never put the
+            // response body into logs or exception text; callers only need a stable
+            // parse failure class to decide whether to retry/fail closed.
+            log.error("JSON 解析错误: {}", e.getClass().getSimpleName());
+            throw new RuntimeException("LLM response parse error", e);
+        }
+    }
+
+    /** Capture only provider-declared usage fields; response text is not retained. */
+    private void captureUsage(JsonObject response) {
+        if (response == null || !response.has("usage") || !response.get("usage").isJsonObject()) {
+            return;
+        }
+        JsonObject usage = response.getAsJsonObject("usage");
+        long input = nonNegativeLong(usage, "prompt_tokens");
+        long output = nonNegativeLong(usage, "completion_tokens");
+        if (input < 0 || output < 0) return;
+        // Only accept an explicitly provider-reported price with its currency.
+        // Never estimate billing from tokens, latency, response length or model name.
+        BigDecimal cost = nonNegativeDecimal(usage, "cost");
+        String currency = optionalText(usage, "currency");
+        if (cost != null && (currency == null || currency.isBlank())) {
+            cost = null;
+            currency = null;
+        }
+        lastUsage.set(new LlmUsage(input, output, cost, currency, Instant.now()));
+    }
+
+    private static long nonNegativeLong(JsonObject object, String name) {
+        if (!object.has(name) || object.get(name).isJsonNull()) return -1;
+        try {
+            long value = object.get(name).getAsLong();
+            return value < 0 ? -1 : value;
+        } catch (RuntimeException ignored) {
+            return -1;
+        }
+    }
+
+    private static BigDecimal nonNegativeDecimal(JsonObject object, String name) {
+        if (!object.has(name) || object.get(name).isJsonNull()) return null;
+        try {
+            BigDecimal value = object.get(name).getAsBigDecimal();
+            return value.signum() < 0 ? null : value;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String optionalText(JsonObject object, String name) {
+        if (!object.has(name) || object.get(name).isJsonNull()) return null;
+        try {
+            String value = object.get(name).getAsString();
+            return value == null || value.isBlank() ? null : value.trim();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Build a provider circuit scope without persisting or logging the
+     * credential.  Profile rotation therefore gets an independent account
+     * bucket for each key while the model remains part of the scope.
+     */
+    private ProviderCircuitKey circuitKeyFor(String requestBaseUrl, String requestApiKey) {
+        return new ProviderCircuitKey("openai", "key-" + fingerprint(requestBaseUrl + "\u0000" + requestApiKey), model);
+    }
+
+    private static String fingerprint(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder result = new StringBuilder(digest.length * 2);
+            for (byte item : digest) result.append(String.format("%02x", item));
+            return result.toString();
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 is required for provider account references", impossible);
+        }
+    }
+
+    private static String providerRequestId(HttpResponse<?> response) {
+        String value = response.headers().firstValue("x-request-id")
+                .or(() -> response.headers().firstValue("request-id"))
+                .orElse(null);
+        if (value == null) return null;
+        String safe = value.trim();
+        return safe.matches("[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}") ? safe : null;
+    }
+
+    /** Extract only a bounded provider error code; never retain the response body. */
+    private static String providerCode(String responseBody) {
+        if (responseBody == null || responseBody.isBlank()) return null;
+        try {
+            JsonObject root = JsonParser.parseString(responseBody).getAsJsonObject();
+            String value = optionalText(root, "code");
+            if (value == null && root.has("error") && root.get("error").isJsonObject()) {
+                value = optionalText(root.getAsJsonObject("error"), "code");
+                if (value == null) value = optionalText(root.getAsJsonObject("error"), "type");
+            }
+            return value != null && value.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+                    ? value : null;
+        } catch (RuntimeException ignored) {
+            return null;
         }
     }
 

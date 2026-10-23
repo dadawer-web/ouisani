@@ -26,7 +26,7 @@ import java.util.Map;
  * <p>
  * 使用方式：
  * <pre>
- * AiosAppManager.configure(scheduler);
+ * AiosAppManager.configure(scheduler, executionBoundary, outputPublisher, launchBoundary);
  * AiosAppManager.installAndRun(manifestText);
  * </pre>
  */
@@ -35,12 +35,56 @@ public class AiosAppManager {
     private static final Logger log = LoggerFactory.getLogger(AiosAppManager.class);
 
     private static TaskScheduler scheduler;
+    private static volatile AppExecutionBoundary appExecutionBoundary = AppExecutionBoundary.deny();
+    private static volatile AppOutputEventPublisher appOutputEventPublisher =
+            new LegacyAppOutputEventBusPublisher();
+    private static volatile AppLaunchBoundary appLaunchBoundary = AppLaunchBoundary.deny();
 
     public static void configure(TaskScheduler taskScheduler) {
+        configure(taskScheduler, AppExecutionBoundary.deny(), new LegacyAppOutputEventBusPublisher());
+    }
+
+    /**
+     * Configures the legacy app shell and an explicit canonical entrypoint
+     * boundary.  The one-argument source-compatible overload is deny-only.
+     */
+    public static void configure(TaskScheduler taskScheduler,
+                                 AppExecutionBoundary executionBoundary) {
+        configure(taskScheduler, executionBoundary, new LegacyAppOutputEventBusPublisher());
+    }
+
+    /**
+     * Configures the legacy app shell with explicit execution and output
+     * boundaries.  The output publisher is a projection only; it does not
+     * grant an application any execution capability.
+     */
+    public static void configure(TaskScheduler taskScheduler,
+                                 AppExecutionBoundary executionBoundary,
+                                 AppOutputEventPublisher outputEventPublisher) {
+        configure(taskScheduler, executionBoundary, outputEventPublisher, AppLaunchBoundary.deny());
+    }
+
+    /**
+     * Configures the legacy app shell with both execution and launch
+     * boundaries.  The launch boundary authorizes workspace/VFS/scheduler
+     * mutation as one request; it does not replace the per-entrypoint
+     * governed execution boundary.
+     */
+    public static void configure(TaskScheduler taskScheduler,
+                                 AppExecutionBoundary executionBoundary,
+                                 AppOutputEventPublisher outputEventPublisher,
+                                 AppLaunchBoundary launchBoundary) {
         scheduler = taskScheduler;
-        // P3 启动注入：把 MemoryManager 的 currentProvider 包装为 VersionedMemoryStore
-        // 并注册为全局 primary store，让 MemoryViewerRoutes 的端点真正可用
-        // （否则端点路由虽挂载但 store 永远 null，请求一律返回 503）
+        appExecutionBoundary = java.util.Objects.requireNonNull(executionBoundary,
+                "app execution boundary must not be null");
+        appOutputEventPublisher = java.util.Objects.requireNonNull(outputEventPublisher,
+                "app output event publisher must not be null");
+        appLaunchBoundary = java.util.Objects.requireNonNull(launchBoundary,
+                "app launch boundary must not be null");
+        // P3 legacy compatibility: only install the old primary projection
+        // when no canonical memory boundary is mounted.  The server may
+        // mount that boundary after this legacy shell bootstrap; the mount
+        // itself retires any already-created primary reference.
         wirePrimaryMemoryStore();
         // R4.1：从环境变量装配远程执行器配置（SSH/Slurm/Modal/Modal-REST）到
         // RemoteExecutorConfigRegistry — 幂等、best-effort，无 env 时零注册不影响启动
@@ -62,22 +106,30 @@ public class AiosAppManager {
     }
 
     /**
-     * 幂等注入 VersionedMemoryStore.setPrimaryStore — 重复调用不会覆盖已存在的 store
-     * （避免 clobber 调用方手动注入的 store 或丢失已有 versionTable）。
+     * 幂等注入旧 VersionedMemoryStore 兼容投影 — 重复调用不会覆盖已有 store。
+     * canonical gateway 已挂载时不装配该无作用域投影，避免旧查看器绕过
+     * canonical MemoryGovernanceService；无 gateway 的旧/experimental 启动仍保留
+     * source-compatible 行为，供尚未迁移的兼容调用方使用。
      * <p>
      * 由 {@link #configure(TaskScheduler)} 自动调用；也可独立调用进行测试。
      */
     private static void wirePrimaryMemoryStore() {
+        MemoryManager memoryManager = MemoryManager.getInstance();
+        if (memoryManager.isCanonicalGatewayMounted()) {
+            log.warn("[App Manager] 未注入 legacy primary VersionedMemoryStore："
+                    + "canonical memory boundary active (reason=CANONICAL_SCOPE_REQUIRED)");
+            return;
+        }
         if (VersionedMemoryStore.getPrimaryStore() != null) {
             log.debug("[App Manager] primary memory store 已注入，跳过");
             return;
         }
         try {
             VersionedMemoryStore store = new VersionedMemoryStore(
-                    MemoryManager.getInstance().currentProvider());
+                    memoryManager.currentProvider());
             VersionedMemoryStore.setPrimaryStore(store);
             log.info("[App Manager] 已注入 primary VersionedMemoryStore (delegate={})",
-                    MemoryManager.getInstance().currentProvider().providerName());
+                    memoryManager.currentProvider().providerName());
         } catch (Exception e) {
             log.warn("[App Manager] 注入 primary VersionedMemoryStore 失败: {}", e.getMessage());
         }
@@ -99,6 +151,21 @@ public class AiosAppManager {
         int spawnCount = manifest.spawnCount();
         int tokenBudget = manifest.tokenBudget();
         String entrypoint = manifest.entrypoint();
+
+        AppLaunchBoundary.LaunchRequest launchRequest = new AppLaunchBoundary.LaunchRequest(
+                appName,
+                spawnCount,
+                tokenBudget,
+                entrypoint,
+                manifest.mounts(),
+                sha256(appManifestContent));
+        AppLaunchBoundary.Decision launchDecision = appLaunchBoundary.preflight(launchRequest);
+        if (launchDecision == null || !launchDecision.allowed()) {
+            String reason = launchDecision == null
+                    ? "APP_LAUNCH_DECISION_MISSING"
+                    : launchDecision.reasonCode();
+            throw new IllegalStateException(reason);
+        }
 
         System.out.println("[App Manager] Installing generic application: " + appName);
 
@@ -165,13 +232,25 @@ public class AiosAppManager {
             String workerId = appName + "_worker_" + (i + 1);
             GenericAppAgent agent = new GenericAppAgent(workerId, tokenBudget, entrypoint, appName,
                     manifest.enabledSkills(), manifest.enabledRoles(),
-                    physicalFactory.toString(), physicalOutputs.toString());
+                    physicalFactory.toString(), physicalOutputs.toString(), appExecutionBoundary,
+                    appOutputEventPublisher);
             agent.spawn(scheduler);
         }
 
         System.out.println("[App Manager] 应用已启动。");
         log.info("[App Manager] Application '{}' launched: spawnCount={}, budget={}, entrypoint='{}', container={}",
                 appName, spawnCount, tokenBudget, entrypoint, containerDir);
+    }
+
+    private static String sha256(String value) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(java.util.Objects.requireNonNull(value, "manifest content must not be null")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
     }
 
     /**
@@ -187,10 +266,20 @@ public class AiosAppManager {
         private final List<String> enabledRoles;
         private final String physicalFactoryDir;  // 集装箱内 factory 子目录
         private final String physicalOutputsDir;   // 集装箱内 outputs 子目录
+        private final AppExecutionBoundary executionBoundary;
+        private final AppOutputEventPublisher outputEventPublisher;
 
         GenericAppAgent(String agentId, int tokenBudget, String entrypoint, String appName,
                         List<String> enabledSkills, List<String> enabledRoles,
                         String physicalFactoryDir, String physicalOutputsDir) {
+            this(agentId, tokenBudget, entrypoint, appName, enabledSkills, enabledRoles,
+                    physicalFactoryDir, physicalOutputsDir, AppExecutionBoundary.deny());
+        }
+
+        GenericAppAgent(String agentId, int tokenBudget, String entrypoint, String appName,
+                    List<String> enabledSkills, List<String> enabledRoles,
+                    String physicalFactoryDir, String physicalOutputsDir,
+                    AppExecutionBoundary executionBoundary) {
             super(agentId, ProcessPriority.NORMAL, tokenBudget);
             this.entrypoint = entrypoint;
             this.appName = appName;
@@ -198,6 +287,27 @@ public class AiosAppManager {
             this.enabledRoles = enabledRoles != null ? enabledRoles : List.of();
             this.physicalFactoryDir = physicalFactoryDir;
             this.physicalOutputsDir = physicalOutputsDir;
+            this.executionBoundary = java.util.Objects.requireNonNull(executionBoundary,
+                    "app execution boundary must not be null");
+            this.outputEventPublisher = new LegacyAppOutputEventBusPublisher();
+        }
+
+        GenericAppAgent(String agentId, int tokenBudget, String entrypoint, String appName,
+                        List<String> enabledSkills, List<String> enabledRoles,
+                        String physicalFactoryDir, String physicalOutputsDir,
+                        AppExecutionBoundary executionBoundary,
+                        AppOutputEventPublisher outputEventPublisher) {
+            super(agentId, ProcessPriority.NORMAL, tokenBudget);
+            this.entrypoint = entrypoint;
+            this.appName = appName;
+            this.enabledSkills = enabledSkills != null ? enabledSkills : List.of();
+            this.enabledRoles = enabledRoles != null ? enabledRoles : List.of();
+            this.physicalFactoryDir = physicalFactoryDir;
+            this.physicalOutputsDir = physicalOutputsDir;
+            this.executionBoundary = java.util.Objects.requireNonNull(executionBoundary,
+                    "app execution boundary must not be null");
+            this.outputEventPublisher = java.util.Objects.requireNonNull(outputEventPublisher,
+                    "app output event publisher must not be null");
         }
 
         @Override
@@ -211,8 +321,8 @@ public class AiosAppManager {
                 return;
             }
 
-            // 所有入口点统一路由到沙箱执行，绝不发给 LLM
-            // 特权穿透：直接实例化 BashTool，绕过 Syscall 安全检查
+            // 所有入口点统一路由到沙箱执行，绝不发给 LLM。先做边界预检，
+            // 防止缺少 canonical context 时先创建目录、挂载 VFS 或写入清单。
             // /factory 已通过 registerPhysicalWorkspace 映射到物理磁盘，文件可直接访问
             try {
                 System.out.println("[GenericAppAgent] Executing entrypoint (Privileged Mode): " + entrypoint);
@@ -220,6 +330,12 @@ public class AiosAppManager {
                 // 当前应用的集装箱物理路径（从实例字段获取，防状态泄漏）
                 final String effectiveFactoryDir = physicalFactoryDir;
                 final String effectiveOutputsDir = physicalOutputsDir;
+                final AppExecutionBoundary.Request preflightRequest =
+                        new AppExecutionBoundary.Request(agentId, entrypoint, effectiveFactoryDir);
+                AppExecutionBoundary.ExecutionResult preflight = executionBoundary.preflight(preflightRequest);
+                if (!preflight.success()) {
+                    throw new IllegalStateException(preflight.reasonCode());
+                }
 
                 // ── VFS 全量签出 (Checkout)：将 /factory 下所有文件刷到物理磁盘 ──
                 // 这一步确保母体通过 writeText 写入 VFS 的所有文件都真实存在于物理机上
@@ -372,22 +488,23 @@ public class AiosAppManager {
                     }
                 }
 
-                com.ouisani.aios.core.tool.BashTool bashTool = new com.ouisani.aios.core.tool.BashTool();
-                com.ouisani.aios.core.tool.BashTool.Input input = new com.ouisani.aios.core.tool.BashTool.Input(physicalCommand);
-                // 构造特权运行上下文：工作目录为物理机真实目录
-                com.ouisani.aios.core.tool.ToolContext privilegedContext =
-                        new com.ouisani.aios.core.tool.ToolContext(agentId, sdk, effectiveFactoryDir);
-                com.ouisani.aios.core.tool.ToolOutput output = bashTool.call(input, privilegedContext);
-
-                String resultText = output.toText();
+                // The legacy app agent has no canonical Action/Delegation/
+                // Policy/Approval context.  The injected boundary therefore
+                // denies by default; only an explicitly composed governed
+                // boundary may reach a real shell leaf.
+                AppExecutionBoundary.Request executionRequest =
+                        new AppExecutionBoundary.Request(agentId, physicalCommand, effectiveFactoryDir);
+                AppExecutionBoundary.ExecutionResult execution = executionBoundary.execute(
+                        executionRequest);
+                String resultText = execution.output();
                 System.out.println("[GenericAppAgent] Execution Result: " +
                         (resultText != null && resultText.length() > 300 ? resultText.substring(0, 300) + "..." : resultText));
 
                 // 致命错误拦截：检测 Bash 输出中的关键错误信号，触发 SemanticCrashAnalyzer
-                if (!output.success() || containsFatalError(resultText)) {
+                if (!execution.success() || containsFatalError(resultText)) {
                     System.err.println("🚨 [GenericAppAgent] FATAL: Script execution failed. Triggering Kernel Panic...");
-                    throw new RuntimeException("App Crash detected in User Space: " +
-                            (resultText != null && resultText.length() > 200 ? resultText.substring(0, 200) : resultText));
+                    throw new RuntimeException("App Crash detected in User Space: "
+                            + execution.reasonCode());
                 }
 
                 // 执行成功 — 将 stdout 桥接到 EventBus，网关自动推给前端 WebSocket
@@ -399,7 +516,7 @@ public class AiosAppManager {
                     String logJson = String.format(
                             "{\"type\":\"APP_OUTPUT\", \"agentId\":\"%s\", \"timestamp\":%d, \"payload\":\"%s\"}",
                             appName, System.currentTimeMillis(), escapedPayload);
-                    com.ouisani.aios.core.network.EventBus.instance().broadcast("sys.eventbus.logs", logJson);
+                    outputEventPublisher.publish("sys.eventbus.logs", logJson);
                     System.out.println("[AppManager] App stdout published to EventBus.");
                 } catch (Exception e) {
                     System.err.println("[GenericAppAgent] EventBus publish failed: " + e.getMessage());

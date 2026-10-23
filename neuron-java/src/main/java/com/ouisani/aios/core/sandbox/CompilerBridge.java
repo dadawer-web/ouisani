@@ -1,5 +1,6 @@
 package com.ouisani.aios.core.sandbox;
 
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import com.ouisani.aios.core.ipc.SignalType;
 import com.ouisani.aios.core.telemetry.SemanticEtw;
 import org.slf4j.Logger;
@@ -8,6 +9,8 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -75,6 +78,12 @@ public final class CompilerBridge {
     /** 编译产物索引：compileId → CompilationResult */
     private final ConcurrentHashMap<String, CompilationResult> compilationIndex = new ConcurrentHashMap<>();
 
+    /** Explicit roots keep boundary tests out of the source tree. */
+    private final Path jitSourceDirectory;
+    private final Path jitOutputDirectory;
+    private final String jitCacheDirectoryDisplay;
+    private final ProcessStarter processStarter;
+
     /** 编译 ID 序列 */
     private final AtomicLong compileIdSeq = new AtomicLong(0);
 
@@ -85,6 +94,26 @@ public final class CompilerBridge {
     private final AtomicLong totalFailures = new AtomicLong(0);
 
     private CompilerBridge() {
+        this(Path.of(JIT_SRC_DIR), Path.of(JIT_OUT_DIR),
+                CompilerBridge::startNativeProcess, JIT_CACHE_DIR);
+    }
+
+    /** Package-private seam for deterministic tests; production uses the native starter below. */
+    CompilerBridge(Path jitSourceDirectory, Path jitOutputDirectory,
+                   ProcessStarter processStarter) {
+        this(jitSourceDirectory, jitOutputDirectory, processStarter,
+                jitSourceDirectory == null ? "" : jitSourceDirectory.toString());
+    }
+
+    private CompilerBridge(Path jitSourceDirectory, Path jitOutputDirectory,
+                           ProcessStarter processStarter, String jitCacheDirectoryDisplay) {
+        this.jitSourceDirectory = Objects.requireNonNull(jitSourceDirectory, "jitSourceDirectory")
+                .toAbsolutePath().normalize();
+        this.jitOutputDirectory = Objects.requireNonNull(jitOutputDirectory, "jitOutputDirectory")
+                .toAbsolutePath().normalize();
+        this.processStarter = Objects.requireNonNull(processStarter, "processStarter");
+        this.jitCacheDirectoryDisplay = jitCacheDirectoryDisplay == null
+                || jitCacheDirectoryDisplay.isBlank() ? JIT_CACHE_DIR : jitCacheDirectoryDisplay;
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -102,6 +131,86 @@ public final class CompilerBridge {
      * @return CompilationResult 编译结果
      */
     public CompilationResult compile(String sourceCode, String language) {
+        if ("java".equalsIgnoreCase(language) || "c".equalsIgnoreCase(language)
+                || "rust".equalsIgnoreCase(language)) {
+            log.warn("[CompilerBridge] reason=governance_context_required operation=jit_compile language={}",
+                    language);
+            return CompilationResult.failed("jit-governance-rejected", language,
+                    "jit_compile_requires_governed_executor");
+        }
+        return compileInternal(sourceCode, language);
+    }
+
+    /**
+     * Governed Java compilation entry. The token is issued by
+     * {@code GovernedToolExecutor} only after identity, policy, approval,
+     * digest and (when configured) durable Action Ledger claim succeed.
+     * The token is consumed before directory creation, source writes, or
+     * native compiler launch.
+     */
+    public CompilationResult compileGoverned(String sourceCode, String language,
+                                             GovernedExecutionToken governanceToken) {
+        if (sourceCode == null || sourceCode.isBlank()) {
+            return CompilationResult.failed("jit-input-rejected", language, "jit_source_required");
+        }
+        if (!"java".equalsIgnoreCase(language)) {
+            return CompilationResult.failed("jit-language-rejected", language,
+                    "jit_java_governed_only");
+        }
+        if (governanceToken == null || !governanceToken.consume()) {
+            log.warn("[CompilerBridge] reason=governance_token_missing_or_reused operation=jit_compile");
+            return CompilationResult.failed("jit-governance-rejected", language,
+                    "governance_token_missing_or_reused");
+        }
+        return compileInternal(sourceCode, "java");
+    }
+
+    /**
+     * Governed C compilation entry.  C compilation writes a source file and
+     * may launch the host clang toolchain, so it has the same leaf-boundary
+     * requirements as Java compilation.  The token is consumed before any
+     * directory or source mutation.
+     */
+    public CompilationResult compileCGoverned(String sourceCode, String language,
+                                              GovernedExecutionToken governanceToken) {
+        if (sourceCode == null || sourceCode.isBlank()) {
+            return CompilationResult.failed("jit-input-rejected", language, "jit_source_required");
+        }
+        if (!"c".equalsIgnoreCase(language)) {
+            return CompilationResult.failed("jit-language-rejected", language,
+                    "jit_c_governed_only");
+        }
+        if (governanceToken == null || !governanceToken.consume()) {
+            log.warn("[CompilerBridge] reason=governance_token_missing_or_reused operation=jit_compile");
+            return CompilationResult.failed("jit-governance-rejected", language,
+                    "governance_token_missing_or_reused");
+        }
+        return compileInternal(sourceCode, "c");
+    }
+
+    /**
+     * Governed Rust compilation entry.  Rust compilation writes a source file
+     * and may launch the host rustc toolchain, so it cannot use the legacy
+     * unbound compile entry.
+     */
+    public CompilationResult compileRustGoverned(String sourceCode, String language,
+                                                 GovernedExecutionToken governanceToken) {
+        if (sourceCode == null || sourceCode.isBlank()) {
+            return CompilationResult.failed("jit-input-rejected", language, "jit_source_required");
+        }
+        if (!"rust".equalsIgnoreCase(language)) {
+            return CompilationResult.failed("jit-language-rejected", language,
+                    "jit_rust_governed_only");
+        }
+        if (governanceToken == null || !governanceToken.consume()) {
+            log.warn("[CompilerBridge] reason=governance_token_missing_or_reused operation=jit_compile");
+            return CompilationResult.failed("jit-governance-rejected", language,
+                    "governance_token_missing_or_reused");
+        }
+        return compileInternal(sourceCode, "rust");
+    }
+
+    private CompilationResult compileInternal(String sourceCode, String language) {
         String compileId = "jit-" + compileIdSeq.incrementAndGet();
         totalCompilations.incrementAndGet();
 
@@ -171,19 +280,16 @@ public final class CompilerBridge {
             }
 
             // 写入源文件
-            Path srcFile = Path.of(JIT_SRC_DIR, compileId, className + ".java");
+            Path srcFile = jitSourceDirectory.resolve(compileId).resolve(className + ".java");
             Files.createDirectories(srcFile.getParent());
             Files.writeString(srcFile, sourceCode);
 
             // 调用 javac
-            Path outDir = Path.of(JIT_OUT_DIR, compileId);
+            Path outDir = jitOutputDirectory.resolve(compileId);
             Files.createDirectories(outDir);
 
-            ProcessBuilder pb = new ProcessBuilder(
-                    "javac", "-d", outDir.toString(), srcFile.toString()
-            );
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            Process process = processStarter.start(List.of(
+                    "javac", "-d", outDir.toString(), srcFile.toString()));
 
             String output = new String(process.getInputStream().readAllBytes());
             int exitCode = process.waitFor();
@@ -218,27 +324,24 @@ public final class CompilerBridge {
     private CompilationResult compileC(String compileId, String sourceCode) {
         try {
             // 写入源文件
-            Path srcFile = Path.of(JIT_SRC_DIR, compileId, "agent_generated.c");
+            Path srcFile = jitSourceDirectory.resolve(compileId).resolve("agent_generated.c");
             Files.createDirectories(srcFile.getParent());
             Files.writeString(srcFile, sourceCode);
 
             // 输出路径
-            Path outDir = Path.of(JIT_OUT_DIR, compileId);
+            Path outDir = jitOutputDirectory.resolve(compileId);
             Files.createDirectories(outDir);
             Path wasmFile = outDir.resolve("agent_generated.wasm");
 
             // 尝试使用 clang 编译到 wasm32-wasi
-            ProcessBuilder pb = new ProcessBuilder(
-                    "clang", "--target=wasm32-wasi",
-                    "--sysroot=/opt/wasi-sysroot",
-                    "-O2", "-o", wasmFile.toString(),
-                    srcFile.toString(),
-                    "-lwasi-emulated-signal"
-            );
-            pb.redirectErrorStream(true);
-
             try {
-                Process process = pb.start();
+                Process process = processStarter.start(List.of(
+                        "clang", "--target=wasm32-wasi",
+                        "--sysroot=/opt/wasi-sysroot",
+                        "-O2", "-o", wasmFile.toString(),
+                        srcFile.toString(),
+                        "-lwasi-emulated-signal"
+                ));
                 String output = new String(process.getInputStream().readAllBytes());
                 int exitCode = process.waitFor();
 
@@ -273,25 +376,22 @@ public final class CompilerBridge {
     private CompilationResult compileRust(String compileId, String sourceCode) {
         try {
             // Rust 编译需要 cargo 项目结构，这里简化处理
-            Path outDir = Path.of(JIT_OUT_DIR, compileId);
+            Path outDir = jitOutputDirectory.resolve(compileId);
             Files.createDirectories(outDir);
 
             // 尝试使用 rustc 直接编译
-            Path srcFile = Path.of(JIT_SRC_DIR, compileId, "agent_generated.rs");
+            Path srcFile = jitSourceDirectory.resolve(compileId).resolve("agent_generated.rs");
             Files.createDirectories(srcFile.getParent());
             Files.writeString(srcFile, sourceCode);
 
             Path wasmFile = outDir.resolve("agent_generated.wasm");
 
-            ProcessBuilder pb = new ProcessBuilder(
-                    "rustc", "--target=wasm32-wasi",
-                    "-O", "-o", wasmFile.toString(),
-                    srcFile.toString()
-            );
-            pb.redirectErrorStream(true);
-
             try {
-                Process process = pb.start();
+                Process process = processStarter.start(List.of(
+                        "rustc", "--target=wasm32-wasi",
+                        "-O", "-o", wasmFile.toString(),
+                        srcFile.toString()
+                ));
                 String output = new String(process.getInputStream().readAllBytes());
                 int exitCode = process.waitFor();
 
@@ -350,14 +450,26 @@ public final class CompilerBridge {
                 │  Cache Directory     : %s
                 └─────────────────────────────────────────────────"""
                 .formatted(totalCompilations.get(), totalSuccesses.get(),
-                        totalFailures.get(), compilationIndex.size(), JIT_CACHE_DIR);
+                        totalFailures.get(), compilationIndex.size(), jitCacheDirectoryDisplay);
     }
 
     // ── 内部辅助 ──
 
     private void ensureDirectories() throws IOException {
-        Files.createDirectories(Path.of(JIT_SRC_DIR));
-        Files.createDirectories(Path.of(JIT_OUT_DIR));
+        Files.createDirectories(jitSourceDirectory);
+        Files.createDirectories(jitOutputDirectory);
+    }
+
+    /** The only native ProcessBuilder leaf for the Java/C compiler slice. */
+    private static Process startNativeProcess(List<String> command) throws IOException {
+        ProcessBuilder process = new ProcessBuilder(command);
+        process.redirectErrorStream(true);
+        return process.start();
+    }
+
+    @FunctionalInterface
+    interface ProcessStarter {
+        Process start(List<String> command) throws IOException;
     }
 
     /**
@@ -389,7 +501,8 @@ public final class CompilerBridge {
         };
 
         CompilationResult result = CompilationResult.success(compileId, language,
-                JIT_OUT_DIR + "/" + compileId + "/mock.wasm", mockWasm, "main");
+                jitOutputDirectory.resolve(compileId).resolve("mock.wasm").toString(),
+                mockWasm, "main");
         result.setMock(true);
         result.setMockReason(reason);
         return result;

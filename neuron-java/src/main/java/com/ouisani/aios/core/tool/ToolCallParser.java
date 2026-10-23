@@ -81,7 +81,16 @@ final class ToolCallParser {
                 int closeIdx = response.indexOf(closeTag, tagEnd + 1);
                 if (closeIdx < 0) { searchStart = tagEnd + 1; continue; }
 
-                String params = response.substring(tagEnd + 1, closeIdx).trim();
+                String rawParams = response.substring(tagEnd + 1, closeIdx).trim();
+                // Some providers omit the outer <tool_call>/<function=...> wrapper and
+                // emit a direct tool tag instead:
+                //   <file_read><parameter=path>/factory/a.md</parameter></file_read>
+                // Keep the direct-tag form for simple scalar payloads, but normalize its
+                // parameter markup to the JSON contract expected by QueryEngine. Without
+                // this normalization extractJsonString() sees an XML string and silently
+                // supplies an empty path/command, producing misleading "path required" or
+                // "empty command" failures.
+                String params = normalizeParameterMarkup(rawParams, tagName);
                 calls.add(new ToolCall(tagName, params));
                 searchStart = closeIdx + closeTag.length();
                 continue;
@@ -120,13 +129,15 @@ final class ToolCallParser {
                     int closeTagEnd = response.indexOf('>', closeIdx);
                     if (closeTagEnd < 0) { searchStart = tagEnd + 1; continue; }
 
-                    String params = response.substring(tagEnd + 1, closeIdx).trim();
+                    String rawParams = response.substring(tagEnd + 1, closeIdx).trim();
+                    String params = normalizeParameterMarkup(rawParams, funcName);
                     if (registeredToolNames.contains(funcName)) {
                         calls.add(new ToolCall(funcName, params));
                     }
                     searchStart = closeTagEnd + 1;
                 } else {
-                    String params = response.substring(tagEnd + 1, closeIdx).trim();
+                    String rawParams = response.substring(tagEnd + 1, closeIdx).trim();
+                    String params = normalizeParameterMarkup(rawParams, funcName);
                     if (registeredToolNames.contains(funcName)) {
                         calls.add(new ToolCall(funcName, params));
                     }
@@ -140,6 +151,144 @@ final class ToolCallParser {
         }
 
         return calls;
+    }
+
+    /**
+     * Normalize the legacy XML parameter form used by several LLM backends.
+     *
+     * <p>Returns the original trimmed payload when it is not parameter markup so
+     * existing direct-tag calls such as {@code <glob>*.java</glob>} retain their
+     * historical semantics.</p>
+     */
+    static String normalizeParameterMarkup(String raw) {
+        return normalizeParameterMarkup(raw, null);
+    }
+
+    /**
+     * Normalise both the documented {@code <parameter=name>} form and the
+     * attribute form emitted by a few providers ({@code <parameter name="…">}).
+     * The latter is intentionally handled here rather than in each tool so the
+     * parser always hands QueryEngine a JSON object.
+     */
+    static String normalizeParameterMarkup(String raw, String toolName) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (!trimmed.contains("<parameter")) return trimmed;
+
+        StringBuilder json = new StringBuilder("{");
+        Set<String> usedNames = new LinkedHashSet<>();
+        List<String> positionalNames = positionalParameterNames(toolName);
+        int searchStart = 0;
+        int parsed = 0;
+        while (searchStart < trimmed.length()) {
+            int paramStart = trimmed.indexOf("<parameter", searchStart);
+            if (paramStart < 0) break;
+
+            int tagEnd = findParameterTagEnd(trimmed, paramStart + "<parameter".length());
+            if (tagEnd < 0) break;
+
+            String openingTag = trimmed.substring(paramStart, tagEnd + 1);
+            ParameterAttribute attribute = parseParameterAttribute(openingTag);
+            String name = attribute.name();
+            int closeIdx = trimmed.indexOf("</parameter>", tagEnd + 1);
+            if (closeIdx < 0) break;
+
+            // Some providers omit the outer closing tag when they switch from
+            // <parameter path="…"> to a nested <parameter content="…">. Keep
+            // the outer attribute and continue parsing the nested parameter.
+            int nestedStart = trimmed.indexOf("<parameter", tagEnd + 1);
+            if (nestedStart >= 0 && nestedStart < closeIdx) {
+                parsed = appendParameter(json, parsed, usedNames, name, attribute.value());
+                searchStart = nestedStart;
+                continue;
+            }
+
+            String value = trimmed.substring(tagEnd + 1, closeIdx);
+            if ((value == null || value.isBlank()) && attribute.value() != null) {
+                value = attribute.value();
+            }
+            if (!name.isEmpty()) {
+                // A malformed <parameter>content>… form is common enough to
+                // repair when the tool schema makes the intended field clear.
+                if (name.equals("_unnamed") && value.startsWith("content>")) {
+                    name = "content";
+                    value = value.substring("content>".length());
+                } else if (name.equals("_unnamed")) {
+                    name = nextPositionalName(positionalNames, usedNames);
+                }
+                parsed = appendParameter(json, parsed, usedNames, name, value);
+            }
+            searchStart = closeIdx + "</parameter>".length();
+        }
+
+        // If the markup was incomplete, preserve it so the tool can report a
+        // useful validation error instead of turning it into an empty object.
+        return parsed == 0 ? trimmed : json.append('}').toString();
+    }
+
+    private record ParameterAttribute(String name, String value) {}
+
+    private static int findParameterTagEnd(String text, int searchStart) {
+        char quote = 0;
+        for (int i = searchStart; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (quote != 0) {
+                if (c == quote && (i == 0 || text.charAt(i - 1) != '\\')) quote = 0;
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+            } else if (c == '>') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static ParameterAttribute parseParameterAttribute(String openingTag) {
+        String body = openingTag.substring("<parameter".length(), openingTag.length() - 1).trim();
+        if (body.startsWith("=")) {
+            String name = cleanTagName(body.substring(1).trim());
+            return new ParameterAttribute(name.isEmpty() ? "_unnamed" : name, null);
+        }
+        if (body.isEmpty()) return new ParameterAttribute("_unnamed", null);
+
+        int eq = body.indexOf('=');
+        if (eq < 1) return new ParameterAttribute("_unnamed", null);
+        String name = cleanTagName(body.substring(0, eq).trim());
+        String value = body.substring(eq + 1).trim();
+        if (value.length() >= 2 && ((value.startsWith("\"") && value.endsWith("\""))
+                || (value.startsWith("'") && value.endsWith("'")))) {
+            value = value.substring(1, value.length() - 1);
+        }
+        return new ParameterAttribute(name.isEmpty() ? "_unnamed" : name, value);
+    }
+
+    private static int appendParameter(StringBuilder json, int parsed,
+                                       Set<String> usedNames, String name, String value) {
+        if (name == null || name.isBlank() || "_unnamed".equals(name)) return parsed;
+        if (parsed++ > 0) json.append(',');
+        json.append('"').append(escapeJsonString(name)).append("\":\"")
+                .append(escapeJsonString(value == null ? "" : value)).append('"');
+        usedNames.add(name);
+        return parsed;
+    }
+
+    private static String nextPositionalName(List<String> names, Set<String> usedNames) {
+        for (String name : names) {
+            if (!usedNames.contains(name)) return name;
+        }
+        return "_unnamed";
+    }
+
+    private static List<String> positionalParameterNames(String toolName) {
+        if (toolName == null) return List.of();
+        return switch (toolName) {
+            case "bash" -> List.of("command", "timeoutSeconds");
+            case "file_read" -> List.of("path", "offset", "limit");
+            case "file_write" -> List.of("path", "content");
+            case "file_edit" -> List.of("path", "old_string", "new_string");
+            case "human_response" -> List.of("question", "context");
+            default -> List.of();
+        };
     }
 
     /**
@@ -164,34 +313,13 @@ final class ToolCallParser {
 
                 if (!registeredToolNames.contains(funcName)) return null;
 
-                // 提取参数
-                StringBuilder params = new StringBuilder();
-                int paramSearchStart = tagEnd + 1;
-                while (paramSearchStart < blockContent.length()) {
-                    int paramStart = blockContent.indexOf("<parameter=", paramSearchStart);
-                    if (paramStart < 0) break;
-
-                    int paramEqIdx = paramStart + 11; // skip "<parameter="
-                    int paramTagEnd = blockContent.indexOf('>', paramEqIdx);
-                    if (paramTagEnd < 0) break;
-
-                    String paramName = blockContent.substring(paramEqIdx, paramTagEnd).trim();
-                    paramName = cleanTagName(paramName);
-
-                    int paramCloseIdx = blockContent.indexOf("</parameter>", paramTagEnd + 1);
-                    if (paramCloseIdx < 0) break;
-
-                    String paramValue = blockContent.substring(paramTagEnd + 1, paramCloseIdx).trim();
-
-                    // 构建 JSON 参数
-                    if (!params.isEmpty()) params.append(",");
-                    params.append("\"").append(escapeJsonString(paramName)).append("\":")
-                          .append("\"").append(escapeJsonString(paramValue)).append("\"");
-
-                    paramSearchStart = paramCloseIdx + "</parameter>".length();
-                }
-
-                String paramsJson = params.isEmpty() ? "{}" : "{" + params + "}";
+                // 提取参数。不要只匹配 <parameter=...>：部分模型会输出
+                // <parameter name="...">，统一交给同一个规范化器处理。
+                int functionClose = blockContent.indexOf("</function", tagEnd + 1);
+                String rawParams = functionClose >= 0
+                        ? blockContent.substring(tagEnd + 1, functionClose).trim()
+                        : blockContent.substring(tagEnd + 1).trim();
+                String paramsJson = normalizeParameterMarkup(rawParams, funcName);
                 return new ToolCall(funcName, paramsJson);
             }
         }
@@ -223,9 +351,10 @@ final class ToolCallParser {
                 int contentStart = idx + openTag.length();
                 String closeTag = "</" + toolName + ">";
                 int closeIdx = blockContent.indexOf(closeTag, contentStart);
-                String params = closeIdx >= 0
+                String rawParams = closeIdx >= 0
                         ? blockContent.substring(contentStart, closeIdx).trim()
                         : blockContent.substring(contentStart).trim();
+                String params = normalizeParameterMarkup(rawParams, toolName);
                 return new ToolCall(toolName, params);
             }
         }

@@ -1,6 +1,7 @@
 package com.ouisani.aios.vfs;
 
 import com.ouisani.aios.core.VfsNode;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import io.javalin.websocket.WsContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,7 +49,6 @@ public non-sealed class WebSocketNode implements VfsNode {
     public void attachWsContext(WsContext ctx) {
         this.wsContext = ctx;
         log.info("[WebSocketNode] WS context attached: path={}, sessionId={}", path, ctx.sessionId());
-        drainSendQueue();
     }
 
     public void detachWsContext() {
@@ -111,7 +111,30 @@ public non-sealed class WebSocketNode implements VfsNode {
     }
 
     @Override
+    @Deprecated
     public boolean write(String data) {
+        log.warn("[WebSocketNode] reason=governance_context_required operation=write path={}", path);
+        return false;
+    }
+
+    /**
+     * Send one frame only while a governed action is active.  Disconnected
+     * frames are deliberately not queued for later replay: a reconnect is a
+     * new transport state and cannot reuse an old authorization decision.
+     */
+    public boolean writeGoverned(String data, GovernedExecutionToken token) {
+        if (token == null || !token.consume()) {
+            log.warn("[WebSocketNode] reason=governed_token_missing_or_reused operation=write path={}", path);
+            return false;
+        }
+        return writeAfterGovernance(data);
+    }
+
+    private boolean writeAfterGovernance(String data) {
+        if (data == null || wsContext == null) {
+            log.warn("[WebSocketNode] reason=websocket_disconnected operation=write path={}", path);
+            return false;
+        }
         if (wsContext != null) {
             try {
                 wsContext.send(data);
@@ -119,32 +142,15 @@ public non-sealed class WebSocketNode implements VfsNode {
                 log.debug("[WebSocketNode] Agent→WS direct: path={}, dataLen={}", path, data.length());
                 return true;
             } catch (Exception e) {
-                log.warn("[WebSocketNode] WS send failed, queuing: path={}, error={}", path, e.getMessage());
+                log.warn("[WebSocketNode] reason=websocket_send_failed operation=write path={}", path);
+                return false;
             }
         }
-        try {
-            sendQueue.put(data);
-            log.debug("[WebSocketNode] Agent→sendQueue: path={}, dataLen={}", path, data.length());
-            return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.warn("[WebSocketNode] sendQueue put interrupted: path={}", path);
-            return false;
-        }
+        return false;
     }
 
     private void drainSendQueue() {
-        if (wsContext == null) return;
-        String pending;
-        while ((pending = sendQueue.poll()) != null) {
-            try {
-                wsContext.send(pending);
-                totalSent.incrementAndGet();
-            } catch (Exception e) {
-                log.warn("[WebSocketNode] Failed to drain sendQueue: path={}", path);
-                break;
-            }
-        }
+        log.warn("[WebSocketNode] reason=governance_context_required operation=drain_send_queue path={}", path);
     }
 
     public String pollRecv() {

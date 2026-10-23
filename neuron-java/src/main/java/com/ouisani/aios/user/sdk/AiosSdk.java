@@ -21,6 +21,7 @@ import com.ouisani.aios.core.compact.CompactService;
 import com.ouisani.aios.core.context.ClaudeMdLoader;
 import com.ouisani.aios.core.context.SystemPromptBuilder;
 import com.ouisani.aios.core.hook.HookManager;
+import com.ouisani.aios.core.llm.LlmUsage;
 import com.ouisani.aios.core.memory.SessionMemoryService;
 import com.ouisani.aios.core.permission.PermissionChecker;
 import com.ouisani.aios.core.permission.PermissionMode;
@@ -34,6 +35,7 @@ import org.slf4j.LoggerFactory;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * AIOS 用户空间 SDK — 封装底层 SyscallDispatcher 的高级 API，
@@ -140,6 +142,13 @@ public final class AiosSdk implements ToolSdk {
         }
         // systemPrompt 恒 ""（与现状一致：真正的 system prompt 已 bake 进 prompt 字符串）
         return router.thinkStream(prompt, "", ephemeralContext, onDelta);
+    }
+
+    @Override
+    public Optional<LlmUsage> lastLlmUsage() {
+        com.ouisani.aios.core.llm.LlmRouter router =
+                SyscallDispatcher.getInstance().getLlmRouter();
+        return router == null ? Optional.empty() : router.lastUsage();
     }
 
     // ── VFS ──

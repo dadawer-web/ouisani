@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.Set;
 
 /**
  * Lightweight, durable mission registry layered above workflow runs.
@@ -144,6 +145,38 @@ public final class MissionManager {
                     .sorted(Comparator.comparingLong((MissionState m) -> m.updatedAt).reversed())
                     .map(this::snapshot)
                     .toList();
+        }
+    }
+
+    /**
+     * Close durable ACTIVE/WAITING_APPROVAL records that have no matching live
+     * runtime after a backend restart. History is retained, but phantom work no
+     * longer appears in the UI's running or approval queues.
+     */
+    public int reconcileStaleRuntimeState(Set<String> liveRunIds, long createdBefore) {
+        Set<String> live = liveRunIds == null ? Set.of() : Set.copyOf(liveRunIds);
+        synchronized (lock) {
+            ensureLoadedLocked();
+            int cleaned = 0;
+            for (MissionState state : missions) {
+                boolean activeStatus = MissionStatus.ACTIVE.name().equals(state.status)
+                        || MissionStatus.WAITING_APPROVAL.name().equals(state.status);
+                if (!activeStatus || state.updatedAt >= createdBefore) continue;
+                boolean hasLiveRun = state.runIds != null && state.runIds.stream().anyMatch(live::contains);
+                if (hasLiveRun) continue;
+                state.status = MissionStatus.FAILED.name();
+                state.currentState = "Stopped: stale runtime state was cleaned";
+                state.nextStep = "Start a new run if this mission is still needed";
+                state.pendingApprovals.clear();
+                state.completionReport = "No live workflow or agent existed after backend restart.";
+                touch(state);
+                cleaned++;
+            }
+            if (cleaned > 0) {
+                persistLocked();
+                log.info("[Mission] cleaned {} stale ACTIVE/WAITING_APPROVAL records", cleaned);
+            }
+            return cleaned;
         }
     }
 

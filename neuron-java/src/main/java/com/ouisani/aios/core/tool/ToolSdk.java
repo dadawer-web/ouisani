@@ -1,5 +1,8 @@
 package com.ouisani.aios.core.tool;
 
+import com.ouisani.aios.core.llm.LlmUsage;
+
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -49,6 +52,11 @@ public interface ToolSdk {
      */
     default String thinkStream(String agentId, String prompt, String ephemeralContext, Consumer<String> onDelta) {
         return thinkStream(agentId, prompt, onDelta);
+    }
+
+    /** Latest provider-reported usage for the calling thread, when available. */
+    default Optional<LlmUsage> lastLlmUsage() {
+        return Optional.empty();
     }
 
     /**

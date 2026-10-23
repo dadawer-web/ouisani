@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
  * LLM 提供者接口 — AIOS 的"硬件驱动抽象层"。
@@ -28,6 +29,16 @@ public interface LlmProvider {
 
     /** 返回此 Provider 的名称标识 */
     String name();
+
+    /**
+     * Returns the non-secret scope used by the durable provider circuit.  A
+     * provider implementation with several accounts or models should
+     * override this method; the default keeps older providers source
+     * compatible without introducing a credential into the scope.
+     */
+    default ProviderCircuitKey circuitKey() {
+        return new ProviderCircuitKey(name(), "default", "default");
+    }
 
     /**
      * 返回此 Provider 对应的算力核心层级。
@@ -280,4 +291,13 @@ public interface LlmProvider {
 
     /** 检查此 Provider 是否可用（API Key 已配置且服务可达） */
     boolean isAvailable();
+
+    /**
+     * Returns the latest provider-reported usage on the calling thread.
+     * Providers that do not expose usage return empty; callers must not infer
+     * cost or tokens from latency, response length, or provider name.
+     */
+    default Optional<LlmUsage> lastUsage() {
+        return Optional.empty();
+    }
 }

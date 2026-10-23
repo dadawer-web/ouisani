@@ -31,6 +31,9 @@ public class BashTool implements Tool<BashTool.Input> {
 
     public record Input(String command, int timeoutSeconds) implements ToolInput, BashToolLike {
         public Input {
+            if (command == null || command.isBlank()) {
+                throw new IllegalArgumentException("command required");
+            }
             if (timeoutSeconds <= 0) timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
         }
 
@@ -57,6 +60,9 @@ public class BashTool implements Tool<BashTool.Input> {
 
     @Override
     public ToolOutput call(Input input, ToolContext context) {
+        if (context == null || !context.backend().isGoverned()) {
+            return ToolOutput.fail("shell_requires_governed_executor");
+        }
         // ── 入参防御：绝不允许空命令默不作声地死掉 ──
         if (input.command() == null || input.command().isBlank()) {
             String errorMsg = "ERROR: Invalid tool call format. The 'command' parameter must not be empty. "

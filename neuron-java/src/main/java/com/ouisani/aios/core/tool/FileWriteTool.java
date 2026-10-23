@@ -46,6 +46,9 @@ public class FileWriteTool implements Tool<FileWriteTool.Input> {
     @Override
     public ToolOutput call(Input input, ToolContext context) {
         try {
+            if (context == null || !context.backend().isGoverned()) {
+                return ToolOutput.fail("file_mutation_requires_governed_executor");
+            }
             // 0. Containment Zone 检查 — 防止 Agent 写入 SYSTEM/SECRETS 等禁止区域
             ContainmentZoneManager.instance().enforceAccess(input.path(),
                     ContainmentZoneManager.Operation.WRITE);

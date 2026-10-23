@@ -45,7 +45,17 @@ public class PermissionChecker {
 
     private static final Logger log = LoggerFactory.getLogger(PermissionChecker.class);
 
-    private PermissionMode mode = PermissionMode.DEFAULT;
+    /**
+     * 启动级权限模式覆盖。默认不设置，保持 DEFAULT；只有用户显式设置
+     * {@code -Daios.permission.mode=...} 或 {@code AIOS_PERMISSION_MODE=...}
+     * 时才改变新建 PermissionChecker 的初始模式。
+     */
+    private static final PermissionMode STARTUP_DEFAULT_MODE = resolveStartupDefaultMode();
+
+    /** Frontend-controlled session override; null means each checker uses its own mode. */
+    private static volatile PermissionMode runtimeModeOverride;
+
+    private PermissionMode mode = STARTUP_DEFAULT_MODE;
     private final List<PermissionRule> denyRules = new ArrayList<>();
     private final List<PermissionRule> askRules = new ArrayList<>();
     private final List<PermissionRule> allowRules = new ArrayList<>();
@@ -102,6 +112,30 @@ public class PermissionChecker {
     private static final Set<String> SAFE_AUTO_TOOLS = Set.of(
             "file_read", "grep", "glob", "web_fetch", "web_search"
     );
+
+    private static PermissionMode resolveStartupDefaultMode() {
+        String raw = null;
+        try {
+            raw = System.getProperty("aios.permission.mode");
+        } catch (SecurityException ignored) {
+            // 受限运行时无法读取系统属性时，继续尝试环境变量。
+        }
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("AIOS_PERMISSION_MODE");
+        }
+        if (raw == null || raw.isBlank()) return PermissionMode.DEFAULT;
+
+        PermissionMode resolved = PermissionMode.fromString(raw);
+        if (resolved == PermissionMode.DEFAULT && !"default".equalsIgnoreCase(raw.trim())) {
+            log.warn("[Permission] Unknown startup mode '{}'; falling back to DEFAULT", raw);
+        } else if (resolved == PermissionMode.BYPASS) {
+            log.warn("[Permission] STARTUP BYPASS ENABLED — tool prompts and safety asks are skipped; "
+                    + "tenant/workflow/digest hard guards remain active");
+        } else {
+            log.info("[Permission] Startup default mode: {}", resolved.key());
+        }
+        return resolved;
+    }
 
     /**
      * 不允许 target-scoped 预授权的工具（exec/destructive）。
@@ -183,7 +217,8 @@ public class PermissionChecker {
         // 返回 null 表示不适用或放行；返回 DENY 则跳过模式分发直接定罪（仍走 recordDenial）
         PermissionDecision decision = checkTenantOwnership(tool, input, context);
         if (decision == null) {
-            decision = switch (mode) {
+            PermissionMode effectiveMode = runtimeModeOverride != null ? runtimeModeOverride : mode;
+            decision = switch (effectiveMode) {
                 case DEFAULT      -> checkDefault(tool, input, context);
                 case PLAN         -> checkPlan(tool, input, context);
                 case AUTO         -> checkAuto(tool, input, context);
@@ -193,7 +228,7 @@ public class PermissionChecker {
             };
 
             // DONT_ASK 不变式防御性兜底
-            if (mode == PermissionMode.DONT_ASK && decision.needsPrompt()) {
+            if (effectiveMode == PermissionMode.DONT_ASK && decision.needsPrompt()) {
                 log.warn("[Permission] DONT_ASK invariant violated (got ASK), converting → DENY: {}",
                         decision.message());
                 decision = convertAskToDeny(decision, tool, input);
@@ -756,16 +791,25 @@ public class PermissionChecker {
         if (input == null) return null;
         String json = input.toJson();
         if (json == null) return null;
-        for (String key : new String[]{"\"target\"", "\"path\"", "\"url\"", "\"channel\"", "\"to\""}) {
-            int idx = json.indexOf(key);
-            if (idx < 0) continue;
-            int colon = json.indexOf(':', idx);
-            if (colon < 0) continue;
-            int quoteStart = json.indexOf('"', colon + 1);
-            if (quoteStart < 0) continue;
-            int quoteEnd = json.indexOf('"', quoteStart + 1);
-            if (quoteEnd < 0) continue;
-            return json.substring(quoteStart + 1, quoteEnd);
+        // Parse the JSON instead of slicing quoted text.  In particular, a
+        // Windows path is encoded with escaped backslashes (\\\\) and the
+        // raw substring would no longer equal the target granted by the
+        // approval.  A malformed/non-object payload is not a target.
+        try {
+            com.google.gson.JsonElement parsed = com.google.gson.JsonParser.parseString(json);
+            if (!parsed.isJsonObject()) return null;
+            com.google.gson.JsonObject object = parsed.getAsJsonObject();
+            for (String key : new String[]{"target", "path", "url", "channel", "to"}) {
+                com.google.gson.JsonElement value = object.get(key);
+                if (value != null && value.isJsonPrimitive()
+                        && value.getAsJsonPrimitive().isString()) {
+                    String target = value.getAsString();
+                    return target.isBlank() ? null : target;
+                }
+            }
+        } catch (RuntimeException malformedJson) {
+            log.debug("[Permission] target extraction rejected malformed JSON: {}",
+                    malformedJson.getClass().getSimpleName());
         }
         return null;
     }
@@ -1251,6 +1295,24 @@ public class PermissionChecker {
 
     public void setMode(PermissionMode mode) { this.mode = mode; }
     public PermissionMode getMode() { return mode; }
+
+    /** 当前端显式切换免确认模式时，覆盖所有新旧 PermissionChecker 实例。 */
+    public static PermissionMode runtimeModeOverride() { return runtimeModeOverride; }
+
+    /**
+     * 设置运行时全局权限覆盖。传入 null 清除覆盖并恢复各 checker 自身的模式。
+     * 硬性租户/工作流/digest 校验不经过此开关，因此不会被绕过。
+     */
+    public static void setRuntimeModeOverride(PermissionMode override) {
+        runtimeModeOverride = override;
+        if (override == PermissionMode.BYPASS) {
+            log.warn("[Permission] RUNTIME BYPASS ENABLED by frontend — approval prompts are disabled");
+        } else if (override == null) {
+            log.info("[Permission] Runtime mode override cleared");
+        } else {
+            log.info("[Permission] Runtime mode override set: {}", override.key());
+        }
+    }
 
     public void addRule(PermissionRule rule) {
         switch (rule.behavior()) {

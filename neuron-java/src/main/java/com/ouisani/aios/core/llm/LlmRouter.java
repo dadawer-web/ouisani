@@ -80,6 +80,8 @@ public class LlmRouter implements LlmProvider {
     private final AtomicLong eCoreDispatches = new AtomicLong(0);
     private final AtomicLong turboBoosts = new AtomicLong(0);
     private final AtomicLong downgrades = new AtomicLong(0);
+    /** Usage belongs to the calling model request, not to a global counter. */
+    private final ThreadLocal<LlmUsage> lastUsage = new ThreadLocal<>();
 
     public LlmRouter() {
         coreProviders.put(ComputeCore.P_CORE, new ArrayList<>());
@@ -138,6 +140,7 @@ public class LlmRouter implements LlmProvider {
 
     @Override
     public String think(String prompt, String systemPrompt) {
+        lastUsage.remove();
         RoutingDecision decision = route(prompt);
         LlmProvider provider = resolveProvider(decision.backendName);
 
@@ -150,6 +153,7 @@ public class LlmRouter implements LlmProvider {
 
         try {
             String result = provider.think(prompt, systemPrompt);
+            rememberUsage(provider);
 
             // ── 安全断言：绝不允许空响应穿透 ──
             if (result == null || result.isBlank()) {
@@ -172,6 +176,7 @@ public class LlmRouter implements LlmProvider {
             return result;
 
         } catch (RuntimeException e) {
+            if (LlmRateLimitException.find(e) != null) throw e;
             // 空响应断言抛出的 RuntimeException 必须穿透，不能被 Turbo Boost 吞掉
             if (e.getMessage() != null && e.getMessage().startsWith("Turbo Boost returned empty payload")) {
                 throw e;
@@ -202,6 +207,7 @@ public class LlmRouter implements LlmProvider {
      * @return 完整的文本回复
      */
     public String thinkStream(String prompt, String systemPrompt, java.util.function.Consumer<String> onDelta) {
+        lastUsage.remove();
         RoutingDecision decision = route(prompt);
         LlmProvider provider = resolveProvider(decision.backendName());
 
@@ -218,11 +224,15 @@ public class LlmRouter implements LlmProvider {
         log.debug("[LlmRouter] thinkStream 路由到: {} (core={})", provider.name(), provider.computeCore());
 
         try {
-            return provider.thinkStream(prompt, systemPrompt, onDelta);
+            String result = provider.thinkStream(prompt, systemPrompt, onDelta);
+            rememberUsage(provider);
+            return result;
         } catch (Exception e) {
+            if (LlmRateLimitException.find(e) != null) throw LlmRateLimitException.find(e);
             log.error("[LlmRouter] thinkStream 异常: {}", e.getMessage());
             // 降级到同步模式
             String result = provider.think(prompt, systemPrompt);
+            rememberUsage(provider);
             onDelta.accept(result);
             return result;
         }
@@ -237,6 +247,7 @@ public class LlmRouter implements LlmProvider {
      */
     public String thinkStream(String prompt, String systemPrompt, String ephemeralContext,
                               java.util.function.Consumer<String> onDelta) {
+        lastUsage.remove();
         RoutingDecision decision = route(prompt);
         LlmProvider provider = resolveProvider(decision.backendName());
 
@@ -253,11 +264,15 @@ public class LlmRouter implements LlmProvider {
         log.debug("[LlmRouter] thinkStream(ephemeral) 路由到: {} (core={})", provider.name(), provider.computeCore());
 
         try {
-            return provider.thinkStream(prompt, systemPrompt, ephemeralContext, onDelta);
+            String result = provider.thinkStream(prompt, systemPrompt, ephemeralContext, onDelta);
+            rememberUsage(provider);
+            return result;
         } catch (Exception e) {
+            if (LlmRateLimitException.find(e) != null) throw LlmRateLimitException.find(e);
             log.error("[LlmRouter] thinkStream(ephemeral) 异常: {}", e.getMessage());
             // 降级到同步模式 — 同样透传 ephemeralContext
             String result = provider.think(prompt, systemPrompt, ephemeralContext);
+            rememberUsage(provider);
             onDelta.accept(result);
             return result;
         }
@@ -303,6 +318,7 @@ public class LlmRouter implements LlmProvider {
 
     @Override
     public String thinkWithHistory(List<ChatMessage> messages, String systemPrompt) {
+        lastUsage.remove();
         String lastUserMsg = messages.stream()
                 .filter(m -> "user".equals(m.role()))
                 .map(ChatMessage::contentAsString)
@@ -316,6 +332,7 @@ public class LlmRouter implements LlmProvider {
                 messages.size(), decision.targetCore, decision.backendName);
 
         String result = provider.thinkWithHistory(messages, systemPrompt);
+        rememberUsage(provider);
 
         // ── 安全断言：绝不允许空响应穿透 ──
         if (result == null || result.isBlank()) {
@@ -326,6 +343,7 @@ public class LlmRouter implements LlmProvider {
                 if (pCoreProvider != null) {
                     log.warn("[LLM Router] E_CORE thinkWithHistory 为空，Turbo Boost 至 P_CORE");
                     String pCoreResult = pCoreProvider.thinkWithHistory(messages, systemPrompt);
+                    rememberUsage(pCoreProvider);
                     if (pCoreResult != null && !pCoreResult.isBlank()) return pCoreResult;
                 }
             }
@@ -354,6 +372,7 @@ public class LlmRouter implements LlmProvider {
     public String thinkWithHistoryStream(List<ChatMessage> messages, String systemPrompt,
                                          String ephemeralContext,
                                          java.util.function.Consumer<String> onDelta) {
+        lastUsage.remove();
         String lastUserMsg = messages.stream()
                 .filter(m -> "user".equals(m.role()))
                 .map(ChatMessage::contentAsString)
@@ -376,11 +395,15 @@ public class LlmRouter implements LlmProvider {
         log.debug("[LlmRouter] thinkWithHistoryStream 路由到: {} (core={})", provider.name(), provider.computeCore());
 
         try {
-            return provider.thinkWithHistoryStream(messages, systemPrompt, ephemeralContext, onDelta);
+            String result = provider.thinkWithHistoryStream(messages, systemPrompt, ephemeralContext, onDelta);
+            rememberUsage(provider);
+            return result;
         } catch (Exception e) {
+            if (LlmRateLimitException.find(e) != null) throw LlmRateLimitException.find(e);
             log.error("[LlmRouter] thinkWithHistoryStream 异常: {}", e.getMessage());
             // 降级到同步模式
             String result = provider.thinkWithHistory(messages, systemPrompt, ephemeralContext);
+            rememberUsage(provider);
             onDelta.accept(result);
             return result;
         }
@@ -400,6 +423,19 @@ public class LlmRouter implements LlmProvider {
     @Override
     public boolean isAvailable() {
         return !backendProviders.isEmpty();
+    }
+
+    @Override
+    public Optional<LlmUsage> lastUsage() {
+        return Optional.ofNullable(lastUsage.get());
+    }
+
+    private void rememberUsage(LlmProvider provider) {
+        if (provider == null) {
+            lastUsage.remove();
+            return;
+        }
+        lastUsage.set(provider.lastUsage().orElse(null));
     }
 
     /**

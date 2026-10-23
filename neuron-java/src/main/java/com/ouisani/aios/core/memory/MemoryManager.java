@@ -3,6 +3,8 @@ package com.ouisani.aios.core.memory;
 import com.ouisani.aios.core.config.SemanticRegistry;
 import com.ouisani.aios.core.memory.providers.MemoryProvider;
 import com.ouisani.aios.core.memory.providers.TokenZramProvider;
+import com.ouisani.aios.core.memory.providers.SqliteMemoryProvider;
+import com.ouisani.aios.core.controlplane.application.LegacyMemoryCanonicalGateway;
 import com.ouisani.aios.drivers.memory.Mem0Provider;
 import com.ouisani.aios.drivers.memory.ZepProvider;
 import com.ouisani.aios.core.syscall.SyscallResponse;
@@ -54,6 +56,8 @@ public final class MemoryManager {
     }
 
     private volatile MemoryProvider currentProvider;
+    /** Explicitly mounted canonical boundary for the one migrated syscall entry. */
+    private volatile LegacyMemoryCanonicalGateway canonicalGateway;
 
     private MemoryManager() {
         initializeProvider();
@@ -65,14 +69,21 @@ public final class MemoryManager {
      */
     private void initializeProvider() {
         String providerName = SemanticRegistry.instance().getValue(REGISTRY_KEY);
-
-        if (providerName != null) {
-            currentProvider = switch (providerName.trim()) {
-                case "Mem0" -> new Mem0Provider();
-                case "Zep"  -> new ZepProvider();
-                default     -> new TokenZramProvider();
-            };
-        } else {
+        try {
+            currentProvider = providerName == null || providerName.isBlank()
+                    ? new SqliteMemoryProvider()
+                    : switch (providerName.trim().toLowerCase(java.util.Locale.ROOT)) {
+                        case "mem0" -> new Mem0Provider();
+                        case "zep" -> new ZepProvider();
+                        case "tokenzram", "token-zram" -> new TokenZramProvider();
+                        case "sqlite", "local", "persistent" -> new SqliteMemoryProvider();
+                        default -> {
+                            log.warn("[Memory Subsystem] 未知 Provider '{}'，使用 SQLite", providerName);
+                            yield new SqliteMemoryProvider();
+                        }
+                    };
+        } catch (Exception e) {
+            log.error("[Memory Subsystem] SQLite 初始化失败，降级到 TokenZRAM: {}", e.getMessage());
             currentProvider = new TokenZramProvider();
         }
 
@@ -103,6 +114,43 @@ public final class MemoryManager {
     }
 
     /**
+     * Mount the canonical application boundary for the agent-scoped syscall.
+     * This is an explicit server-composition hook, not a new global provider
+     * lookup.  A mounted gateway never falls back to the old provider when it
+     * rejects a request.
+     */
+    public synchronized void configureCanonicalGateway(LegacyMemoryCanonicalGateway gateway) {
+        this.canonicalGateway = java.util.Objects.requireNonNull(gateway,
+                "canonical memory gateway must not be null");
+
+        // AiosShell configures the legacy AppManager before SyscallServer
+        // mounts this composition.  Retire that unscoped projection at the
+        // canonical boundary; otherwise MemoryViewerRoutes could keep using
+        // it after the governed gateway had already been installed.  This
+        // only clears an in-process reference and never deletes provider data.
+        if (VersionedMemoryStore.getPrimaryStore() != null) {
+            VersionedMemoryStore.setPrimaryStore(null);
+            log.warn("[Memory Subsystem] canonical gateway mounted; legacy primary store projection retired "
+                    + "(reason=CANONICAL_SCOPE_REQUIRED)");
+        }
+    }
+
+    /** True when the server composition has installed the governed memory boundary. */
+    public boolean isCanonicalGatewayMounted() {
+        return canonicalGateway != null;
+    }
+
+    /** Clear the current gateway for an isolated test/bootstrap boundary. */
+    public void clearCanonicalGateway() {
+        this.canonicalGateway = null;
+    }
+
+    /** Clear only the gateway owned by the supplied composition. */
+    public void clearCanonicalGateway(LegacyMemoryCanonicalGateway gateway) {
+        if (gateway != null && this.canonicalGateway == gateway) this.canonicalGateway = null;
+    }
+
+    /**
      * 处理记忆系统调用 — 将 MemoryPayload 路由到当前后端的对应方法。
      *
      * @param payload 记忆系统调用的类型化载荷
@@ -111,6 +159,11 @@ public final class MemoryManager {
     public SyscallResponse processMemorySyscall(MemoryPayload payload) {
         if (payload == null) {
             return SyscallResponse.fail("MemoryPayload must not be null");
+        }
+
+        LegacyMemoryCanonicalGateway gateway = canonicalGateway;
+        if (gateway != null) {
+            return gateway.execute(payload);
         }
 
         String operation = payload.operation();
@@ -142,6 +195,11 @@ public final class MemoryManager {
     public SyscallResponse processMemorySyscall(String agentId, MemoryPayload payload) {
         if (payload == null) {
             return SyscallResponse.fail("MemoryPayload must not be null");
+        }
+
+        LegacyMemoryCanonicalGateway gateway = canonicalGateway;
+        if (gateway != null) {
+            return gateway.execute(agentId, payload);
         }
 
         String operation = payload.operation();

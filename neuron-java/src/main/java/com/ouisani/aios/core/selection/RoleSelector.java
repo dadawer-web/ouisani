@@ -2,7 +2,6 @@ package com.ouisani.aios.core.selection;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.ouisani.aios.core.cost.CostTracker;
 import com.ouisani.aios.core.role.RoleBlueprint;
 import com.ouisani.aios.user.apps.omnifactory.StructuredOutputValidator;
 import com.ouisani.aios.user.sdk.AiosSdk;
@@ -45,14 +44,14 @@ import java.util.function.BiFunction;
  * 2. shuffle candidates（防位置偏置，借鉴 DyLAN LLMNeuron.activate:69-71）
  * 3. 构造 prompt: query + 候选 role 列表（shuffled）+ 输出格式指令
  * 4. LLM 调用: AiosSdk.think("role_selector", prompt)
- *    - CostTracker.recordUsage 估算 token（prompt.length()/4 + response.length()/4）
+ *    - 真实用量只能由 Provider 边界返回并记录；选择器不猜测 token 或费用
  * 5. 解析: StructuredOutputValidator.extractJson → Jackson parse → 取 "selected" 数组
  *    - 验证每个元素是字符串且 ∈ candidates 名集合
  *    - 取前 k 个（防 LLM 输出超额）
  * 6. 任何失败 → fallback 全选
  * </pre>
  *
- * <p>纯函数，无副作用（除 CostTracker 记账 + log）。线程安全。
+ * <p>选择器不产生计费副作用；真实 Provider 用量由 Provider 边界负责记录。线程安全。
  */
 public final class RoleSelector {
 
@@ -150,9 +149,6 @@ public final class RoleSelector {
             return allRoleNames(candidates);
         }
 
-        // ── CostTracker 记账（估算 token，第一版 OpenAiAdapter 未回传真实 token） ──
-        recordEstimatedCost(prompt, response);
-
         // ── 解析 + 验证 ──
         Set<String> candidateNames = allRoleNames(candidates);
         Set<String> selected = parseAndValidate(response, candidateNames, policy.k());
@@ -239,18 +235,6 @@ public final class RoleSelector {
             }
         }
         return selected;
-    }
-
-    /** CostTracker 记账 — 估算 token（prompt+response 长度 / 4） */
-    private static void recordEstimatedCost(String prompt, String response) {
-        try {
-            long inTokens = Math.max(1, prompt.length() / 4);
-            long outTokens = Math.max(1, response.length() / 4);
-            // cost 第一版记 0.0（无价格表）；token 累计是 CostTracker 的主要价值
-            CostTracker.instance().recordUsage(inTokens, outTokens, 0.0);
-        } catch (Exception e) {
-            log.debug("[RoleSelector] CostTracker 记账失败（不影响主流程）: {}", e.getMessage());
-        }
     }
 
     /** 返回全部候选 role 名集合（保序） */

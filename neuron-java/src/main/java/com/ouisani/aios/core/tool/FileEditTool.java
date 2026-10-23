@@ -60,6 +60,9 @@ public class FileEditTool implements Tool<FileEditTool.Input> {
     @Override
     public ToolOutput call(Input input, ToolContext context) {
         try {
+            if (context == null || !context.backend().isGoverned()) {
+                return ToolOutput.fail("file_mutation_requires_governed_executor");
+            }
             // 后端可插拔：所有读写走 context.backend()
             // LocalBackend 默认通过 VfsManager 读写，含命名空间隔离与路径逃逸检查
             if (!context.backend().file_exists(input.path())) {

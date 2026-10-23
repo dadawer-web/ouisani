@@ -1,17 +1,20 @@
 package com.ouisani.aios.core.ast;
 
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
@@ -65,23 +68,35 @@ public class AstGrepRunner {
      */
     public static synchronized boolean isAvailable() {
         if (sgAvailable != null) return sgAvailable;
+        sgAvailable = probeAvailability(AstGrepRunner::startNativeProcess);
+        return sgAvailable;
+    }
+
+    /**
+     * Injectable availability probe for deterministic boundary tests.  This
+     * overload deliberately does not mutate the process-wide cache, so tests
+     * cannot make a later production probe appear healthy.
+     */
+    static boolean isAvailable(NativeProcessStarter processStarter) {
+        return probeAvailability(processStarter);
+    }
+
+    private static boolean probeAvailability(NativeProcessStarter processStarter) {
+        Objects.requireNonNull(processStarter, "processStarter");
         try {
-            ProcessBuilder pb = new ProcessBuilder(SG_COMMAND, "--version");
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            Process process = processStarter.start(List.of(SG_COMMAND, "--version"));
             boolean exited = process.waitFor(TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
             if (exited && process.exitValue() == 0) {
-                sgAvailable = true;
                 log.info("[AST Grep] ast-grep 已检测且可用。");
+                return true;
             } else {
-                sgAvailable = false;
                 log.warn("[AST Grep] sg 命令已找到但返回非零退出码。");
+                return false;
             }
         } catch (Exception e) {
-            sgAvailable = false;
             log.warn("[AST Grep] sg 命令未找到。AST 级操作已禁用。安装: npm i -g @ast-grep/cli");
+            return false;
         }
-        return sgAvailable;
     }
 
     /**
@@ -104,7 +119,13 @@ public class AstGrepRunner {
      * @return 匹配结果的 JSON 数组
      */
     public static List<JsonNode> search(String filePath, String pattern, String language) {
-        if (!isAvailable()) {
+        return search(filePath, pattern, language, AstGrepRunner::startNativeProcess);
+    }
+
+    /** Injectable bounded search seam for deterministic tests. */
+    static List<JsonNode> search(String filePath, String pattern, String language,
+                                 NativeProcessStarter processStarter) {
+        if (!isAvailable(processStarter)) {
             throw new RuntimeException("ast-grep (sg) not installed. Cannot perform AST search.");
         }
 
@@ -113,9 +134,7 @@ public class AstGrepRunner {
             List<String> command = buildSearchCommand(filePath, pattern, language);
             log.debug("[AST Grep] Executing: {}", String.join(" ", command));
 
-            ProcessBuilder pb = new ProcessBuilder(command);
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            Process process = processStarter.start(command);
 
             String output = new BufferedReader(new InputStreamReader(process.getInputStream()))
                     .lines().collect(Collectors.joining("\n"));
@@ -141,6 +160,18 @@ public class AstGrepRunner {
         return results;
     }
 
+    /** The only native ProcessBuilder leaf for AST probe, search, and rewrite. */
+    private static Process startNativeProcess(List<String> command) throws IOException {
+        ProcessBuilder process = new ProcessBuilder(command);
+        process.redirectErrorStream(true);
+        return process.start();
+    }
+
+    @FunctionalInterface
+    interface NativeProcessStarter {
+        Process start(List<String> command) throws IOException;
+    }
+
     /**
      * 结构化替换：使用 AST 模式进行极度安全的微创手术。
      * <p>
@@ -152,7 +183,7 @@ public class AstGrepRunner {
      * @param rewrite  替换后的模式（例如: "int maxRetries = 5;"）
      */
     public static void replace(String filePath, String pattern, String rewrite) {
-        replace(filePath, pattern, rewrite, null);
+        throw new RuntimeException("ast_rewrite_requires_governed_executor");
     }
 
     /**
@@ -164,17 +195,47 @@ public class AstGrepRunner {
      * @param language 目标语言，null 则自动推断
      */
     public static void replace(String filePath, String pattern, String rewrite, String language) {
+        throw new RuntimeException("ast_rewrite_requires_governed_executor");
+    }
+
+    /**
+     * Governed AST rewrite entry.  The token is issued by
+     * {@code GovernedToolExecutor} after ActionGate, approval, digest, and
+     * (when configured) durable Action Ledger claim have succeeded.
+     */
+    public static void replace(String filePath, String pattern, String rewrite,
+                               String language, GovernedExecutionToken governanceToken) {
+        if (governanceToken == null || !governanceToken.consume()) {
+            throw new RuntimeException("governance_token_missing_or_reused");
+        }
         if (!isAvailable()) {
             throw new RuntimeException("ast-grep (sg) not installed. Cannot perform AST replace.");
         }
 
+        replaceAfterAvailability(filePath, pattern, rewrite, language,
+                AstGrepRunner::startNativeProcess);
+    }
+
+    /** Injectable governed rewrite seam for deterministic offline boundary tests. */
+    static void replace(String filePath, String pattern, String rewrite, String language,
+                        GovernedExecutionToken governanceToken,
+                        NativeProcessStarter processStarter) {
+        if (governanceToken == null || !governanceToken.consume()) {
+            throw new RuntimeException("governance_token_missing_or_reused");
+        }
+        if (!probeAvailability(processStarter)) {
+            throw new RuntimeException("ast-grep (sg) not installed. Cannot perform AST replace.");
+        }
+        replaceAfterAvailability(filePath, pattern, rewrite, language, processStarter);
+    }
+
+    private static void replaceAfterAvailability(String filePath, String pattern, String rewrite,
+                                                 String language, NativeProcessStarter processStarter) {
         try {
             List<String> command = buildReplaceCommand(filePath, pattern, rewrite, language);
             log.debug("[AST Grep] Executing: {}", String.join(" ", command));
 
-            ProcessBuilder pb = new ProcessBuilder(command);
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            Process process = processStarter.start(command);
 
             String output = new BufferedReader(new InputStreamReader(process.getInputStream()))
                     .lines().collect(Collectors.joining("\n"));

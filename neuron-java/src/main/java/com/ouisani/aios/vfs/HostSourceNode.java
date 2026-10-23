@@ -1,6 +1,8 @@
 package com.ouisani.aios.vfs;
 
 import com.ouisani.aios.core.VfsNode;
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -102,6 +104,32 @@ public non-sealed class HostSourceNode implements VfsNode {
 
     @Override
     public boolean write(String payload) {
+        // A VfsNode is also exposed through legacy/system callers.  Never let
+        // that raw interface turn a mounted VFS node into an unscoped host
+        // filesystem write.  The canonical path is writeAfterGovernance().
+        log.warn("[HostSourceNode] reason=canonical_file_write_required operation=write");
+        return false;
+    }
+
+    /**
+     * The only host-file mutation leaf for a mounted VFS node.  The enclosing
+     * VFS boundary validates the action target and consumes the one-shot token
+     * immediately before entering this method; this method still verifies the
+     * token binding so a captured token cannot be paired with another action.
+     */
+    public boolean writeAfterGovernance(String payload, ActionEnvelope action, GovernedExecutionToken token) {
+        if (payload == null) {
+            log.warn("[HostSourceNode] reason=missing_file_payload operation=write");
+            return false;
+        }
+        if (action == null) {
+            log.warn("[HostSourceNode] reason=missing_action_envelope operation=write");
+            return false;
+        }
+        if (token == null || !token.matches(action)) {
+            log.warn("[HostSourceNode] reason=governance_token_mismatch operation=write");
+            return false;
+        }
         try {
             Path physical = Path.of(realPhysicalPath);
             // 确保父目录存在
@@ -109,12 +137,10 @@ public non-sealed class HostSourceNode implements VfsNode {
                 Files.createDirectories(physical.getParent());
             }
             Files.writeString(physical, payload, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-            System.out.printf("  💾 [HostSourceNode] 已写入 %d 字符至物理路径: %s%n", payload.length(), realPhysicalPath);
-            log.info("[HostSourceNode] 已写入 {} 字符至物理路径 '{}'", payload.length(), realPhysicalPath);
+            log.info("[HostSourceNode] governed write completed chars={}", payload.length());
             return true;
         } catch (Exception e) {
-            log.error("[HostSourceNode] Write failed for '{}': {}", realPhysicalPath, e.getMessage());
-            System.err.printf("  ❌ [HostSourceNode] Write error: %s%n", e.getMessage());
+            log.warn("[HostSourceNode] reason=host_file_write_failed operation=write");
             return false;
         }
     }

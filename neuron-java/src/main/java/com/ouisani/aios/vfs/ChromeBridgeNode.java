@@ -1,6 +1,7 @@
 package com.ouisani.aios.vfs;
 
 import com.ouisani.aios.core.VfsNode;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import io.javalin.Javalin;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -169,8 +170,30 @@ public non-sealed class ChromeBridgeNode implements VfsNode {
      * {"action":"get_active_tab"}
      * </pre>
      */
+    /**
+     * Legacy VFS writes are deliberately fail-closed.  A raw browser command
+     * has no ActionGate, digest, approval, or Evidence context.
+     */
     @Override
+    @Deprecated
     public boolean write(String payload) {
+        log.warn("[ChromeBridge] reason=governance_context_required operation=write");
+        return false;
+    }
+
+    /**
+     * Browser command leaf reached only after the governed tool facade has
+     * authorized the action and installed a one-shot execution marker.
+     */
+    public boolean writeGoverned(String payload, GovernedExecutionToken token) {
+        if (token == null || !token.consume()) {
+            log.warn("[ChromeBridge] reason=governed_token_missing_or_reused operation=write");
+            return false;
+        }
+        return writeAfterGovernance(payload);
+    }
+
+    private boolean writeAfterGovernance(String payload) {
         if (payload == null || payload.isBlank()) return false;
 
         totalWrites.incrementAndGet();

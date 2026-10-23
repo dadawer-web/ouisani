@@ -1,13 +1,25 @@
 package com.ouisani.aios.user.apps.omnifactory;
 
 import com.ouisani.aios.core.VfsManager;
+import com.ouisani.aios.core.controlplane.application.WorkflowEnginePort;
+import com.ouisani.aios.core.controlplane.application.ExecutorRouter;
+import com.ouisani.aios.core.controlplane.domain.common.StableId;
+import com.ouisani.aios.core.controlplane.domain.mission.CanonicalRunManifest;
+import com.ouisani.aios.core.controlplane.domain.mission.RunNode;
+import com.ouisani.aios.core.controlplane.domain.message.AgentMessageEnvelope;
+import com.ouisani.aios.core.controlplane.domain.message.AgentMessageType;
+import com.ouisani.aios.core.controlplane.domain.message.TaskHandoffPayload;
+import com.ouisani.aios.core.controlplane.domain.common.SchemaVersion;
+import com.ouisani.aios.core.controlplane.integration.WorkflowControlMessageSender;
+import com.ouisani.aios.core.controlplane.integration.WorkflowTaskMessageSender;
 import com.ouisani.aios.core.continuation.ContinuationManager;
 import com.ouisani.aios.core.importance.ImportanceBackwardPass;
 import com.ouisani.aios.core.importance.ImportanceRecord;
 import com.ouisani.aios.core.importance.ImportanceStore;
 import com.ouisani.aios.core.ipc.VariablePool;
+import com.ouisani.aios.core.llm.LlmRateLimitException;
+import com.ouisani.aios.core.mcp.SubAgentSkillExecutionPort;
 import com.ouisani.aios.core.mission.MissionManager;
-import com.ouisani.aios.core.network.EventBus;
 import com.ouisani.aios.core.role.RoleBlueprint;
 import com.ouisani.aios.core.role.RoleBlueprintLoader;
 import com.ouisani.aios.core.selection.RoleSelector;
@@ -84,6 +96,14 @@ public class WorkflowEngine {
     /** 自愈器 — 故障恢复与拓扑突变 */
     private final WorkflowHealer healer = new WorkflowHealer(this, registry);
     private final VerificationEngine verificationEngine = new VerificationEngine();
+    /** Composition-injected canonical sender; null means legacy task dispatch DENY. */
+    private volatile WorkflowTaskMessageSender canonicalTaskSender;
+    /** Composition-injected canonical lifecycle control sender; null means DENY. */
+    private volatile WorkflowControlMessageSender canonicalControlSender;
+    /** Injected status-event projection; the default retains legacy channels. */
+    private final WorkflowEventPublisher eventPublisher;
+    /** Explicit boundary for the old WorkflowManifest launch API; default is deny-only. */
+    private volatile WorkflowLaunchBoundary legacyLaunchBoundary = WorkflowLaunchBoundary.deny();
 
     // 默认注册的 Layer
     private static final List<GraphEngineLayer> DEFAULT_LAYERS = List.of(
@@ -95,6 +115,57 @@ public class WorkflowEngine {
         static final WorkflowEngine INSTANCE = new WorkflowEngine();
     }
 
+    public WorkflowEngine() {
+        this(null, null, new LegacyWorkflowEventBusPublisher());
+    }
+
+    /** Injectable constructor used by a composition or deterministic boundary test. */
+    public WorkflowEngine(WorkflowTaskMessageSender canonicalTaskSender) {
+        this(canonicalTaskSender, null, new LegacyWorkflowEventBusPublisher());
+    }
+
+    /** Injectable constructor with both task and lifecycle-control boundaries. */
+    public WorkflowEngine(WorkflowTaskMessageSender canonicalTaskSender,
+                          WorkflowControlMessageSender canonicalControlSender) {
+        this(canonicalTaskSender, canonicalControlSender, new LegacyWorkflowEventBusPublisher());
+    }
+
+    /**
+     * Full composition constructor.  Workflow event publication remains
+     * synchronous and channel-compatible, but no longer requires the engine
+     * to reach the global EventBus directly.
+     */
+    public WorkflowEngine(WorkflowTaskMessageSender canonicalTaskSender,
+                          WorkflowControlMessageSender canonicalControlSender,
+                          WorkflowEventPublisher eventPublisher) {
+        this(canonicalTaskSender, canonicalControlSender, eventPublisher, WorkflowLaunchBoundary.deny());
+    }
+
+    /** Full composition constructor with an explicit legacy-launch boundary. */
+    public WorkflowEngine(WorkflowTaskMessageSender canonicalTaskSender,
+                          WorkflowControlMessageSender canonicalControlSender,
+                          WorkflowEventPublisher eventPublisher,
+                          WorkflowLaunchBoundary legacyLaunchBoundary) {
+        // Keep the singleton and injected instances on the same initialized
+        // execution baseline.  The canonical sender is installed separately
+        // by the composition so construction never creates a global gateway.
+        this.eventPublisher = Objects.requireNonNull(eventPublisher,
+                "workflow event publisher must not be null");
+        this.canonicalTaskSender = canonicalTaskSender;
+        this.canonicalControlSender = canonicalControlSender;
+        this.legacyLaunchBoundary = Objects.requireNonNull(legacyLaunchBoundary,
+                "legacy workflow launch boundary must not be null");
+        layers.addAll(DEFAULT_LAYERS);
+        int staleMissions = MissionManager.instance()
+                .reconcileStaleRuntimeState(runRecords.keySet(), System.currentTimeMillis());
+        log.info("[DAG Engine] Workflow Engine 已初始化。Layer: {}, 虚拟线程 DAG 调度器就绪。",
+                layers.stream().map(GraphEngineLayer::name).toList());
+        if (staleMissions > 0) {
+            log.info("[DAG Engine] 启动对账已收口 {} 条失效 Mission 运行状态", staleMissions);
+        }
+        System.out.println("[DAG Engine] Workflow Engine 已初始化。虚拟线程 DAG 调度器就绪。");
+    }
+
     public static WorkflowEngine getInstance() {
         return Holder.INSTANCE;
     }
@@ -102,6 +173,28 @@ public class WorkflowEngine {
     /** Alias for getInstance() — used by RecoveryStrategy implementations */
     public static WorkflowEngine instance() {
         return getInstance();
+    }
+
+    /** Installs the composition-owned canonical task sender. */
+    public synchronized void installCanonicalTaskSender(WorkflowTaskMessageSender sender) {
+        this.canonicalTaskSender = Objects.requireNonNull(sender,
+                "canonical workflow task sender must not be null");
+    }
+
+    /** Clears only the expected composition-owned sender during shutdown. */
+    public synchronized void clearCanonicalTaskSender(WorkflowTaskMessageSender expected) {
+        if (canonicalTaskSender == expected) canonicalTaskSender = null;
+    }
+
+    /** Installs the composition-owned canonical lifecycle control sender. */
+    public synchronized void installCanonicalControlSender(WorkflowControlMessageSender sender) {
+        this.canonicalControlSender = Objects.requireNonNull(sender,
+                "canonical workflow control sender must not be null");
+    }
+
+    /** Clears only the expected composition-owned lifecycle sender during shutdown. */
+    public synchronized void clearCanonicalControlSender(WorkflowControlMessageSender expected) {
+        if (canonicalControlSender == expected) canonicalControlSender = null;
     }
 
     public record RunNodeSnapshot(String nodeId, String role, String executor,
@@ -252,7 +345,29 @@ public class WorkflowEngine {
         switch (normalized) {
             case "PAUSE" -> control.pauseRequested = true;
             case "RESUME" -> control.pauseRequested = false;
-            case "CANCEL" -> control.cancelRequested = true;
+            case "CANCEL" -> {
+                control.cancelRequested = true;
+                control.pauseRequested = false;
+                // A paused run may no longer have an executeNode thread at its
+                // control gate.  If nothing is running, terminalize it here
+                // instead of leaving the read model at CANCEL_REQUESTED forever.
+                boolean hasRunningNode = record.nodes.values().stream()
+                        .anyMatch(state -> "RUNNING".equals(state.status) || "PENDING".equals(state.status));
+                if (!hasRunningNode) {
+                    record.status = "CANCELLED";
+                    record.endedAt = System.currentTimeMillis();
+                    record.nodes.values().stream()
+                            .filter(state -> "SUSPENDED".equals(state.status))
+                            .forEach(state -> state.status = "SKIPPED");
+                    Map<String, WorkflowNode> activeNodes = registry.findNodeMapForWorkflow(runId);
+                    if (activeNodes != null) {
+                        activeNodes.values().stream()
+                                .filter(node -> node.getStatus() == WorkflowNode.Status.SUSPENDED)
+                                .forEach(node -> node.setStatus(WorkflowNode.Status.SKIPPED));
+                    }
+                    registry.unregisterActiveWorkflow(runId);
+                }
+            }
             default -> { return false; }
         }
         String missionStatus = switch (normalized) {
@@ -270,7 +385,7 @@ public class WorkflowEngine {
                     null);
         } catch (Throwable ignored) { }
         try {
-            com.ouisani.aios.core.network.EventBus.instance().broadcast(
+            eventPublisher.publish(
                     "sys.workflow.control", "{\"workflowId\":\"" + json(runId)
                             + "\",\"action\":\"" + json(normalized) + "\"}");
         } catch (Throwable ignored) { }
@@ -359,14 +474,6 @@ public class WorkflowEngine {
         return registry.snapshotActiveNodeMaps();
     }
 
-    private WorkflowEngine() {
-        // 注册默认 Layer
-        layers.addAll(DEFAULT_LAYERS);
-        log.info("[DAG Engine] Workflow Engine 已初始化。Layer: {}, 虚拟线程 DAG 调度器就绪。",
-                layers.stream().map(GraphEngineLayer::name).toList());
-        System.out.println("[DAG Engine] Workflow Engine 已初始化。虚拟线程 DAG 调度器就绪。");
-    }
-
     /**
      * 注册 Layer 中间件。
      *
@@ -404,6 +511,19 @@ public class WorkflowEngine {
      * 直接调用 executeDagInternal，避免与 executeDag 重复创建目录。
      */
     public void executeWorkflow(WorkflowManifest manifest, Map<String, AgentBlueprint> blueprintRegistry) {
+        Objects.requireNonNull(manifest, "workflow manifest must not be null");
+        WorkflowLaunchBoundary.Request launchRequest = new WorkflowLaunchBoundary.Request(
+                manifest.workflowName(),
+                manifest.nodes().size(),
+                manifest.missionId(),
+                workflowManifestDigest(manifest, blueprintRegistry));
+        WorkflowLaunchBoundary.Decision launchDecision = legacyLaunchBoundary.preflight(launchRequest);
+        if (launchDecision == null || !launchDecision.allowed()) {
+            String reason = launchDecision == null
+                    ? "CANONICAL_WORKFLOW_LAUNCH_DECISION_MISSING"
+                    : launchDecision.reasonCode();
+            throw new IllegalStateException(reason);
+        }
         System.out.printf("[DAG Engine] 正在执行工作流 '%s'，共 %d 个节点...%n",
                 manifest.workflowName(), manifest.nodes().size());
         log.info("[DAG Engine] 正在执行工作流 '{}'：{} 个节点", manifest.workflowName(), manifest.nodes().size());
@@ -459,6 +579,28 @@ public class WorkflowEngine {
         executeDagInternal(nodes, workspaceDirName, rootContext, manifest.missionId());
     }
 
+    private static String workflowManifestDigest(WorkflowManifest manifest,
+                                                  Map<String, AgentBlueprint> blueprintRegistry) {
+        StringBuilder material = new StringBuilder();
+        material.append(manifest.workflowName()).append('\n')
+                .append(manifest.missionId() == null ? "" : manifest.missionId()).append('\n');
+        manifest.nodes().stream()
+                .map(node -> node.instanceId() + "|" + node.executor())
+                .sorted()
+                .forEach(node -> material.append(node).append('\n'));
+        if (blueprintRegistry != null) {
+            blueprintRegistry.keySet().stream().sorted()
+                    .forEach(key -> material.append("blueprint:").append(key).append('\n'));
+        }
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(material.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
+    }
+
     /**
      * 核心 DAG 调度器 — 公开入口（从零启动主引擎）。
      * <p>
@@ -466,6 +608,7 @@ public class WorkflowEngine {
      * 并注册 VFS 物理映射，确保输入输出统一收敛。
      */
     public void executeDag(List<WorkflowNode> nodes, String workflowId) {
+        ensureLegacyDagLaunchAllowed(nodes, workflowId, null);
         // 创建工作流专属集装箱目录
         String containerBase = com.ouisani.aios.core.config.AiosPaths
                 .workspaceForWorkflow(workflowId, workflowId);
@@ -506,6 +649,17 @@ public class WorkflowEngine {
     public void executeDag(List<WorkflowNode> nodes, String workflowId,
                            List<String> enabledSkills, List<String> enabledRoles,
                            String missionId) {
+        executeDag(nodes, workflowId, enabledSkills, enabledRoles, missionId, null, null);
+    }
+
+    private void executeDag(List<WorkflowNode> nodes, String workflowId,
+                            List<String> enabledSkills, List<String> enabledRoles,
+                            String missionId,
+                            WorkflowEnginePort.CanonicalExecutionContext taskContext,
+                            Map<StableId, ExecutorRouter.RouteDecision> decisions) {
+        if (decisions == null) {
+            ensureLegacyDagLaunchAllowed(nodes, workflowId, missionId);
+        }
         String containerBase = com.ouisani.aios.core.config.AiosPaths
                 .workspaceForWorkflow(workflowId, workflowId);
         java.nio.file.Path containerDir = java.nio.file.Path.of(containerBase);
@@ -522,7 +676,91 @@ public class WorkflowEngine {
         buildDependencyGraph(nodes);
         String workspaceDirName = containerDir.getFileName().toString();
         WorkflowContext rootContext = new WorkflowContext(workspaceDirName);
-        executeDagInternal(nodes, workspaceDirName, rootContext, missionId);
+        executeDagInternal(nodes, workspaceDirName, rootContext, missionId,
+                taskContext, decisions);
+    }
+
+    private void ensureLegacyDagLaunchAllowed(List<WorkflowNode> nodes,
+                                               String workflowId,
+                                               String missionId) {
+        int nodeCount = nodes == null ? 0 : nodes.size();
+        String stableWorkflowId = workflowId == null || workflowId.isBlank()
+                ? "legacy-workflow" : workflowId.trim();
+        String material = stableWorkflowId + "\n"
+                + (missionId == null ? "" : missionId) + "\n"
+                + nodeCount + "\n"
+                + (nodes == null ? "" : nodes.stream()
+                .map(node -> node.instanceId() + "|" + node.executor())
+                .sorted().reduce("", (left, right) -> left + right + "\n"));
+        String digest;
+        try {
+            byte[] bytes = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(material.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            digest = java.util.HexFormat.of().formatHex(bytes);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
+        WorkflowLaunchBoundary.Decision decision = legacyLaunchBoundary.preflight(
+                new WorkflowLaunchBoundary.Request(stableWorkflowId, nodeCount, missionId, digest));
+        if (decision == null || !decision.allowed()) {
+            String reason = decision == null
+                    ? "CANONICAL_WORKFLOW_LAUNCH_DECISION_MISSING"
+                    : decision.reasonCode();
+            throw new IllegalStateException(reason);
+        }
+    }
+
+    /**
+     * Canonical control-plane entry point.
+     *
+     * <p>The compatibility engine accepts only a validated manifest and the
+     * router's resolved node decisions.  It never chooses an executor and it
+     * never consults a process-wide Agent registry.  The legacy DAG model is
+     * created here solely as a transitional execution representation.</p>
+     */
+    public void executeCanonical(CanonicalRunManifest manifest,
+                                 Map<StableId, ExecutorRouter.RouteDecision> decisions) {
+        executeCanonical(manifest, decisions, null);
+    }
+
+    /** Canonical execution with explicit identity/delegation facts for task handoff. */
+    public void executeCanonical(CanonicalRunManifest manifest,
+                                 Map<StableId, ExecutorRouter.RouteDecision> decisions,
+                                 WorkflowEnginePort.CanonicalExecutionContext taskContext) {
+        Objects.requireNonNull(manifest, "canonical run manifest must not be null");
+        Objects.requireNonNull(decisions, "canonical run decisions must not be null");
+        if (decisions.size() != manifest.nodes().size()
+            || !decisions.keySet().containsAll(manifest.nodes().stream()
+                .map(RunNode::nodeId).toList())) {
+            throw new IllegalArgumentException("canonical run must have one resolved decision per node");
+        }
+        if (taskContext != null && !taskContext.matches(manifest)) {
+            throw new IllegalArgumentException("canonical task context scope is invalid");
+        }
+
+        List<WorkflowNode> legacyNodes = new ArrayList<>(manifest.nodes().size());
+        for (RunNode node : manifest.nodes()) {
+            ExecutorRouter.RouteDecision decision = decisions.get(node.nodeId());
+            if (decision == null
+                    || !manifest.runId().equals(decision.request().runId())
+                    || !manifest.organizationId().equals(decision.request().organizationId())
+                    || !node.nodeId().equals(decision.request().nodeId())
+                    || decision.assignmentLease().isRevoked()) {
+                throw new IllegalArgumentException("canonical run decision scope or lease is invalid");
+            }
+            if (taskContext != null && taskContext.grantFor(node.nodeId()) == null) {
+                throw new IllegalArgumentException("canonical task grant is missing");
+            }
+            WorkflowNode legacy = new WorkflowNode(
+                    node.nodeId().value(), node.roleId().value(), node.nodeId().value(),
+                    Map.of("description", node.description(), "resourceOperation",
+                            node.resourceOperation()), "", "",
+                    "controlplane:" + decision.registration().adapterType());
+            node.dependencies().forEach(dependency -> legacy.addDependency(dependency.value()));
+            legacyNodes.add(legacy);
+        }
+        executeDag(legacyNodes, manifest.runId().value(), List.of(), List.of(),
+                manifest.missionId().value(), taskContext, decisions);
     }
 
     /**
@@ -546,10 +784,18 @@ public class WorkflowEngine {
      * </pre>
      */
     private void executeDagInternal(List<WorkflowNode> nodes, String workflowId, WorkflowContext context) {
-        executeDagInternal(nodes, workflowId, context, null);
+        executeDagInternal(nodes, workflowId, context, null, null, null);
     }
 
-    private void executeDagInternal(List<WorkflowNode> nodes, String workflowId, WorkflowContext context, String missionId) {
+    private void executeDagInternal(List<WorkflowNode> nodes, String workflowId,
+                                    WorkflowContext context, String missionId) {
+        executeDagInternal(nodes, workflowId, context, missionId, null, null);
+    }
+
+    private void executeDagInternal(List<WorkflowNode> nodes, String workflowId,
+                                    WorkflowContext context, String missionId,
+                                    WorkflowEnginePort.CanonicalExecutionContext taskContext,
+                                    Map<StableId, ExecutorRouter.RouteDecision> decisions) {
         // ── 端到端 Trace ID 注入 ──
         String traceId = com.ouisani.aios.core.ipc.TraceContext.ensureTraceId(workflowId);
         runRecords.computeIfAbsent(workflowId, ignored -> {
@@ -623,7 +869,7 @@ public class WorkflowEngine {
                     log.debug("[DAG Engine] Node '{}' 上游有异常，但仍进入健康检查", node.instanceId());
                 }
                 // 无论上游是否异常，都执行 executeNode（内部会检查上游状态）
-                executeNode(node, nodeMap, context, workflowId);
+                executeNode(node, nodeMap, context, workflowId, taskContext, decisions);
                 return null; // 将异常结果转为正常完成，阻止级联传播
             }, vThreadPool);
 
@@ -671,7 +917,7 @@ public class WorkflowEngine {
             log.info("[DAG Engine] 工作流有 {} 个挂起节点，等待恢复", suspendedCount);
             emitEvent(new GraphEngineEvent.GraphRunSucceededEvent(workflowId, outputs));
             // 广播挂起状态到前端
-            EventBus.instance().broadcast("sys.workflow.suspended",
+            eventPublisher.publish("sys.workflow.suspended",
                     String.format("{\"workflowId\":\"%s\",\"suspendedNodes\":%d,\"message\":\"等待 RecoveryOrchestrator 修复\"}",
                             workflowId.replace("\"", "\\\""), suspendedCount));
         } else if (failedCount == 0) {
@@ -774,7 +1020,11 @@ public class WorkflowEngine {
      * 支持迭代节点（Iteration Node）的子引擎递归调度。
      */
     void executeNode(WorkflowNode node, Map<String, WorkflowNode> nodeMap,
-                             WorkflowContext context, String workflowId) {
+                     WorkflowContext context, String workflowId) {
+        executeNode(node, nodeMap, context, workflowId, null, null);
+    }
+
+    private void executeNode(WorkflowNode node, Map<String, WorkflowNode> nodeMap, WorkflowContext context, String workflowId, WorkflowEnginePort.CanonicalExecutionContext taskContext, Map<StableId, ExecutorRouter.RouteDecision> decisions) {
         while (isPauseRequested(workflowId) && !isCancelRequested(workflowId)) {
             try {
                 Thread.sleep(200L);
@@ -889,26 +1139,58 @@ public class WorkflowEngine {
             if (node.isIteration()) {
                 // 🔄 【开启子引擎模式】迭代节点递归调度
                 log.info("[DAG Engine] Node {} 是迭代节点。正在启动子引擎...", node.instanceId());
-                executeIterationNode(node, context, workflowId);
+                executeIterationNode(node, context, workflowId, taskContext, decisions);
             } else {
-                // 🏃 【Actor Mode 派单机制】通过 TeamRegistry 异步发信
+                // Validate the canonical context before constructing or
+                // starting any legacy actor.  A missing identity/delegation
+                // must not even create a worker that could perform work.
+                WorkflowTaskMessageSender sender = canonicalTaskSender;
+                if (sender == null || taskContext == null || decisions == null) {
+                    throw new IllegalStateException("WORKFLOW_CANONICAL_TASK_CONTEXT_REQUIRED");
+                }
+                StableId canonicalNodeId = new StableId(node.instanceId());
+                ExecutorRouter.RouteDecision routeDecision = decisions.get(canonicalNodeId);
+                WorkflowEnginePort.HandoffGrant grant = taskContext.grantFor(canonicalNodeId);
+                if (routeDecision == null || grant == null
+                        || !routeDecision.instance().runId().equals(taskContext.runId())
+                        || !routeDecision.instance().agentInstanceId()
+                        .equals(routeDecision.request().agentInstanceId())) {
+                    throw new IllegalStateException("WORKFLOW_CANONICAL_TASK_IDENTITY_INVALID");
+                }
+                TaskHandoffPayload handoff = new TaskHandoffPayload(
+                        "complete workflow node " + node.instanceId(),
+                        List.of(), grant.allowedCapabilities(), grant.resourceScope(),
+                        grant.expiresAt(), "node:" + node.instanceId());
+                AgentMessageEnvelope message = new AgentMessageEnvelope(
+                        SchemaVersion.V1_0,
+                        stableTaskMessageId(taskContext.runId(), canonicalNodeId),
+                        taskContext.organizationId(), taskContext.runId(), taskContext.planVersionId(),
+                        taskContext.sourceAgentInstanceId(), null,
+                        routeDecision.instance().agentInstanceId(), AgentMessageType.TASK_HANDOFF,
+                        null, taskContext.correlationId(), grant.sequence(), taskContext.createdAt(),
+                        handoff.payloadType(), handoff, List.of(), List.of(), taskContext.delegationId());
+
+                // 🏃 【Actor Mode 派单机制】通过 canonical sender 后再投影到 TeamRegistry
                 AbstractAgent taskAgent;
+                String canonicalAgentId = routeDecision.instance().agentInstanceId().value();
                 if ("operator".equalsIgnoreCase(node.executor())) {
                     log.info("[DAG Engine]   └─ 路由至 OperatorAgent（物理 RPA）");
-                    taskAgent = new OperatorAgent(node, context);
+                    taskAgent = new OperatorAgent(node, context, canonicalAgentId);
                 } else if (node.executor() != null && node.executor().startsWith("external")) {
                     // ── 外部 Agent Runner — 借鉴 OmniGent 的 Runner Pattern ──
                     // executor="external" 或 "external:claude-code" 等
                     log.info("[DAG Engine]   └─ 路由至 ExternalAgentRunner（外部 Agent CLI）");
-                    taskAgent = new ExternalAgentRunner(node, context);
+                    taskAgent = new ExternalAgentRunner(node, context, canonicalAgentId);
                 } else if (node.executor() != null && node.executor().startsWith("sub")) {
                     // ── 主从智能体树 — 借鉴 Apix main_agent_node/sub_agent_node ──
                     // executor="sub:tool_name" 挂载单一技能，或 "sub" 走纯 LLM 推理
                     log.info("[DAG Engine]   └─ 路由至 SubAgent（主从树打工人）");
-                    taskAgent = new SubAgent(node, context);
+                    SubAgentSkillExecutionPort skillExecutor =
+                            taskContext.skillExecutorFor(canonicalNodeId);
+                    taskAgent = new SubAgent(node, context, canonicalAgentId, skillExecutor);
                 } else {
                     log.info("[DAG Engine]   └─ 路由至 OmniMotherAgent（逻辑/代码）");
-                    taskAgent = new OmniMotherAgent(node, context);
+                    taskAgent = new OmniMotherAgent(node, context, canonicalAgentId);
                 }
 
                 // 1. 让 Agent 在邮局注册打卡
@@ -921,26 +1203,32 @@ public class WorkflowEngine {
                 java.util.concurrent.CompletableFuture<Void> completionReceipt = new java.util.concurrent.CompletableFuture<>();
                 com.ouisani.aios.core.team.TaskPayload payload = new com.ouisani.aios.core.team.TaskPayload(node, completionReceipt);
 
-                // 4. 引擎作为大主管 (Atlas)，向执行者 (Sisyphus) 派发任务邮件！
-                com.ouisani.aios.core.team.MailMessage mail = new com.ouisani.aios.core.team.MailMessage(
-                        "DAG_Atlas_Engine",
-                        taskAgent.getAgentId(),
-                        com.ouisani.aios.core.team.MailMessage.MessageType.TASK_ASSIGN,
-                        payload
-                );
-                com.ouisani.aios.core.team.TeamRegistry.getInstance().dispatch(mail);
+                WorkflowTaskMessageSender.SendResult sent = sender.send(
+                        message, taskAgent.getAgentId(), payload);
+                if (sent == null || !sent.accepted()) {
+                    throw new IllegalStateException(sent == null
+                            ? "WORKFLOW_CANONICAL_TASK_SEND_FAILED" : sent.reasonCode());
+                }
 
                 // 5. 引擎挂起，死等回执单 (利用虚拟线程，完美阻塞不耗物理CPU)
                 try {
                     completionReceipt.join();
                 } finally {
-                    // 6. 收到回执 (无论成功失败)，向 Agent 发送死亡药丸，安排下班
-                    com.ouisani.aios.core.team.TeamRegistry.getInstance().dispatch(
-                            new com.ouisani.aios.core.team.MailMessage(
-                                    "DAG_Atlas_Engine", taskAgent.getAgentId(),
-                                    com.ouisani.aios.core.team.MailMessage.MessageType.POISON_PILL, null)
-                    );
-                    com.ouisani.aios.core.team.TeamRegistry.getInstance().unregister(taskAgent.getAgentId());
+                    // 6. 收到回执 (无论成功失败)，通过 canonical CONTROL
+                    // 发送死亡药丸。缺少边界时拒绝，不回退到旧 TeamRegistry。
+                    WorkflowControlMessageSender controlSender = canonicalControlSender;
+                    WorkflowControlMessageSender.SendResult terminated = controlSender == null
+                            ? null
+                            : controlSender.sendPoisonPill(message, taskAgent.getAgentId(),
+                            terminationReason(workflowId, node));
+                    if (terminated == null || !terminated.accepted()) {
+                        String reasonCode = terminated == null
+                                ? "WORKFLOW_CANONICAL_CONTROL_CONTEXT_REQUIRED"
+                                : terminated.reasonCode();
+                        log.error("[DAG Engine] canonical agent termination rejected; reasonCode={}",
+                                reasonCode);
+                        throw new IllegalStateException(reasonCode);
+                    }
                 }
             }
 
@@ -1035,6 +1323,28 @@ public class WorkflowEngine {
         } catch (Exception e) {
             long durationMs = System.currentTimeMillis() - startTime;
 
+            LlmRateLimitException limited = LlmRateLimitException.find(e);
+            if (limited != null) {
+                node.setStatus(WorkflowNode.Status.SUSPENDED);
+                node.putOutput("_pause_reason", "llm_rate_limited");
+                node.putOutput("_retry_after_ms", limited.retryAfterMillis());
+                RunRecord run = runRecords.get(workflowId);
+                if (run != null) {
+                    RunNodeState state = run.nodes.computeIfAbsent(node.instanceId(), RunNodeState::new);
+                    state.status = "SUSPENDED";
+                    state.error = limited.getMessage();
+                    state.endedAt = System.currentTimeMillis();
+                    state.durationMs = durationMs;
+                }
+                log.warn("[DAG Engine] Node '{}' 因 HTTP 429 直接暂停，跳过 Core Dump 和 OmniMother 自愈",
+                        node.instanceId());
+                eventPublisher.publish("sys.workflow.rate_limited", String.format(
+                        "{\"workflowId\":\"%s\",\"nodeId\":\"%s\",\"retryAfterMs\":%d}",
+                        json(workflowId), json(node.instanceId()), limited.retryAfterMillis()));
+                invokeLayers(layer -> layer.onNodeRunEnd(node, limited));
+                return;
+            }
+
             // ABORT is terminal: do not send it through the recoverable
             // SUSPENDED path. Other corrective actions remain recoverable and
             // are handed to the existing recovery/orchestration pipeline.
@@ -1098,7 +1408,7 @@ public class WorkflowEngine {
                     System.currentTimeMillis()
             );
 
-            EventBus.instance().broadcast("sys.semantic.crash", crashEvent);
+            eventPublisher.publish("sys.semantic.crash", crashEvent);
             log.info("[DAG Engine] 节点 '{}' 已挂起，崩溃事件已发布到 sys.semantic.crash", node.instanceId());
 
             // ── Step 4: 超时降级 — 如果 RecoveryOrchestrator 在限定时间内未能修复，自动降级为 FAILED ──
@@ -1133,7 +1443,8 @@ public class WorkflowEngine {
                                     downstream.setStatus(WorkflowNode.Status.PENDING);
                                     Thread.startVirtualThread(() -> {
                                         try {
-                                            executeNode(downstream, timeoutNodeMap, ctx, suspendedWorkflowId);
+                                            executeNode(downstream, timeoutNodeMap, ctx, suspendedWorkflowId,
+                                                    taskContext, decisions);
                                         } catch (Exception ex) {
                                             log.error("[DAG Engine] 下游节点 '{}' 重新执行失败: {}",
                                                     downstream.instanceId(), ex.getMessage());
@@ -1182,7 +1493,10 @@ public class WorkflowEngine {
      * @param parentContext  父引擎上下文（作用域链上游）
      * @param workflowId     工作流 ID
      */
-    private void executeIterationNode(WorkflowNode iterationNode, WorkflowContext parentContext, String workflowId) {
+    private void executeIterationNode(WorkflowNode iterationNode, WorkflowContext parentContext,
+                                     String workflowId,
+                                     WorkflowEnginePort.CanonicalExecutionContext taskContext,
+                                     Map<StableId, ExecutorRouter.RouteDecision> decisions) {
         // 1. 解析目标数组变量 (例如 "{{fetch_node.url_list}}")
         Object rawList = parentContext.resolveValue(iterationNode.getIteratorDataVariable());
 
@@ -1222,7 +1536,8 @@ public class WorkflowEngine {
                         log.info("  ├─ [Child Engine] 正在启动迭代 {}/{}（并行）", (index + 1), items.size());
 
                         // C. 递归调用 executeDagInternal，执行内部的子节点
-                        executeDagInternal(iterationNode.getChildNodes(), workflowId, childContext);
+                        executeDagInternal(iterationNode.getChildNodes(), workflowId, childContext,
+                                null, taskContext, decisions);
                         successCount.incrementAndGet();
                     } finally {
                         semaphore.release();
@@ -1516,7 +1831,7 @@ public class WorkflowEngine {
         emitEvent(new GraphEngineEvent.GraphNodeEvent.NodeRunFailedEvent(
                 workflowId, node.instanceId(), node.executor(), failure.getMessage(), 0L, null));
         invokeLayers(layer -> layer.onNodeRunEnd(node, failure));
-        EventBus.instance().broadcast("sys.semantic.crash", semanticCrashPayload(
+        eventPublisher.publish("sys.semantic.crash", semanticCrashPayload(
                 workflowId, node, dumpPath, failure.getMessage()));
     }
 
@@ -1530,6 +1845,22 @@ public class WorkflowEngine {
                 + escape(node.role()) + "\",\"blueprintId\":\""
                 + escape(node.blueprintId()) + "\",\"timestamp\":"
                 + System.currentTimeMillis() + "}";
+    }
+
+    private String terminationReason(String workflowId, WorkflowNode node) {
+        if (isCancelRequested(workflowId)) return "NODE_CANCELLED";
+        if (isPauseRequested(workflowId)) return "NODE_INTERRUPTED";
+        return switch (node.getStatus()) {
+            case FAILED -> "NODE_FAILED";
+            case SUSPENDED -> "NODE_INTERRUPTED";
+            default -> "NODE_COMPLETED";
+        };
+    }
+
+    private static StableId stableTaskMessageId(StableId runId, StableId nodeId) {
+        String source = "workflow-task-message|" + runId.value() + "|" + nodeId.value();
+        return new StableId("workflow-task-" + UUID.nameUUIDFromBytes(
+                source.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
 
     private static String verificationDetails(VerificationResult result) {
@@ -1608,7 +1939,7 @@ public class WorkflowEngine {
                 ? "" : result.correctiveAction().name());
         node.putOutput("_verification_evidence", result.evidence());
         node.putOutput("_verification_failures", result.failures());
-        EventBus.instance().broadcast("sys.workflow.verification",
+        eventPublisher.publish("sys.workflow.verification",
                 verificationPayload(workflowId, node, result));
     }
 

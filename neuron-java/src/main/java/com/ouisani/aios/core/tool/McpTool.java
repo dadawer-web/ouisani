@@ -1,32 +1,63 @@
 package com.ouisani.aios.core.tool;
 
-import com.ouisani.aios.core.mcp.McpClientRegistry;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.ouisani.aios.core.mcp.GovernedMcpHttpTransport;
+import com.ouisani.aios.core.mcp.McpToolExecutionContext;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * MCP 工具调用 — 通过 MCP (Model Context Protocol) 协议调用外部工具。
  * <p>
- * 查找 McpClientRegistry 中已注册的 MCP 服务器，将工具调用请求
- * 路由到目标服务器并返回结果。
+ * 通过构造时注入的受治理 MCP HTTP facade，将工具调用请求
+ * 路由到固定服务器并返回结果。默认构造器没有服务器绑定，因而 fail-closed。
  * <p>
  * OS 类比：相当于 Linux 的 ioctl 系统调用 — 对已注册的设备驱动
  * （MCP 服务器）发送控制命令（工具调用），由驱动程序负责具体执行。
  * <p>
  * 调用流程：
- * 1. 根据 server_name 在 McpClientRegistry 中查找连接
- * 2. 将 JSON 字符串格式的 arguments 解析为 Map
- * 3. 调用 McpClientRegistry.callTool() 执行工具
- * 4. 返回执行结果
+ * 1. 从 ToolContext 读取显式的 Action/Delegation/Evidence context
+ * 2. 从构造时固定的 server → GovernedMcpHttpTransport 绑定中选择 facade
+ * 3. 由 facade 完成 ActionGate、digest、Action Ledger 和 Evidence 写回
+ * 4. 返回脱敏的结构化结果
  */
 public class McpTool implements Tool<McpTool.Input> {
 
     private static final Logger log = LoggerFactory.getLogger(McpTool.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private final Map<String, GovernedMcpHttpTransport> governedTransports;
+
+    /**
+     * Compatibility constructor.  It intentionally has no registry fallback;
+     * an unbound legacy caller is rejected before any MCP request is sent.
+     */
+    public McpTool() {
+        this(Map.of());
+    }
+
+    /**
+     * Explicit composition for migrated callers.  The map is a fixed server
+     * name to fixed governed facade binding; it is never resolved dynamically
+     * from {@link com.ouisani.aios.core.mcp.McpClientRegistry}.
+     */
+    public McpTool(Map<String, GovernedMcpHttpTransport> governedTransports) {
+        if (governedTransports == null) {
+            throw new IllegalArgumentException("MCP governed transport map must not be null");
+        }
+        governedTransports.forEach((server, facade) -> {
+            if (server == null || server.isBlank()) {
+                throw new IllegalArgumentException("MCP governed server binding is invalid");
+            }
+            Objects.requireNonNull(facade, "MCP governed transport must not be null");
+        });
+        this.governedTransports = Map.copyOf(governedTransports);
+    }
 
     /**
      * 工具输入参数。
@@ -84,68 +115,69 @@ public class McpTool implements Tool<McpTool.Input> {
 
     @Override
     public ToolOutput call(Input input, ToolContext context) {
+        if (input == null) {
+            return ToolOutput.fail("MCP_INPUT_REQUIRED");
+        }
+
+        McpToolExecutionContext executionContext = context == null
+                ? null : context.mcpExecutionContext();
+        if (executionContext == null) {
+            log.warn("[McpTool] reason=governance_context_required");
+            return ToolOutput.fail("MCP_GOVERNANCE_CONTEXT_REQUIRED");
+        }
+
+        GovernedMcpHttpTransport governed = governedTransports.get(input.server_name());
+        if (governed == null) {
+            log.warn("[McpTool] reason=governed_server_not_bound");
+            return ToolOutput.fail("MCP_GOVERNED_SERVER_NOT_BOUND");
+        }
+
         try {
-            McpClientRegistry registry = McpClientRegistry.instance();
-
-            // ── 检查服务器是否已注册 ──
-            if (!registry.hasServer(input.server_name())) {
-                String available = String.join(", ", registry.serverNames());
-                return ToolOutput.fail("MCP 服务器 '" + input.server_name() + "' 未注册。"
-                        + "可用服务器: [" + available + "]");
+            // Validate the argument object before creating the canonical MCP request.
+            MAPPER.readValue(input.arguments(), new TypeReference<Map<String, Object>>() {});
+            String message = toJsonRpcMessage(input, executionContext.action().actionId());
+            GovernedMcpHttpTransport.ExecutionResult result = governed.execute(
+                    executionContext.action(), message, context,
+                    executionContext.permissionChecker(), executionContext.delegationContext(),
+                    executionContext.evidenceContext());
+            if (!result.success()) {
+                return ToolOutput.fail("MCP_GOVERNED_CALL_REJECTED:" + result.reasonCode());
             }
-
-            // ── 检查服务器连接状态 ──
-            var connOpt = registry.getConnection(input.server_name());
-            if (connOpt.isPresent()) {
-                var state = connOpt.get().state();
-                if (state != McpClientRegistry.ConnectionState.CONNECTED) {
-                    return ToolOutput.fail("MCP 服务器 '" + input.server_name()
-                            + "' 未连接，当前状态: " + state);
-                }
-            }
-
-            // ── 解析 arguments JSON 字符串为 Map ──
-            Map<String, Object> argsMap;
-            try {
-                argsMap = MAPPER.readValue(input.arguments(),
-                        new TypeReference<Map<String, Object>>() {});
-            } catch (Exception e) {
-                return ToolOutput.fail("arguments JSON 解析失败: " + e.getMessage()
-                        + "，原始输入: " + input.arguments());
-            }
-
-            // ── 调用 MCP 工具 ──
-            log.info("[McpTool] 调用 MCP 工具: server={}, tool={}, args={}",
-                    input.server_name(), input.tool_name(), argsMap.keySet());
-
-            Object result = registry.callTool(input.server_name(), input.tool_name(), argsMap);
-
-            // ── 处理返回结果 ──
-            if (result == null) {
-                return ToolOutput.ok("MCP 工具调用完成，无返回值");
-            }
-
-            // 检查结果中是否包含错误
-            if (result instanceof Map<?, ?> map) {
-                Object error = map.get("error");
-                if (error != null) {
-                    return ToolOutput.fail("MCP 工具调用失败: " + error);
-                }
-            }
-
-            // 将结果序列化为文本
-            String resultText;
-            try {
-                resultText = MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(result);
-            } catch (Exception e) {
-                resultText = result.toString();
-            }
-
-            return ToolOutput.ok(resultText);
+            return ToolOutput.ok(result.mcpResult().message());
 
         } catch (Exception e) {
-            log.error("[McpTool] MCP 工具调用异常", e);
-            return ToolOutput.fail("MCP 工具调用失败: " + e.getMessage());
+            log.warn("[McpTool] reason=governed_call_failed class={}",
+                    e.getClass().getSimpleName());
+            return ToolOutput.fail("MCP_GOVERNED_CALL_FAILED");
+        }
+    }
+
+    /**
+     * Creates the stable JSON-RPC message used by the governed caller path.
+     * The request id is an action-bound identifier, never a secret.
+     */
+    public static String toJsonRpcMessage(Input input, String requestId) {
+        Objects.requireNonNull(input, "MCP input must not be null");
+        if (requestId == null || requestId.isBlank()) {
+            throw new IllegalArgumentException("MCP request id must not be blank");
+        }
+        try {
+            JsonNode arguments = MAPPER.readTree(input.arguments());
+            if (arguments == null || !arguments.isObject()) {
+                throw new IllegalArgumentException("MCP arguments must be a JSON object");
+            }
+            ObjectNode request = MAPPER.createObjectNode();
+            request.put("jsonrpc", "2.0");
+            request.put("id", requestId);
+            request.put("method", "tools/call");
+            ObjectNode params = request.putObject("params");
+            params.put("name", input.tool_name());
+            params.set("arguments", arguments);
+            return MAPPER.writeValueAsString(request);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("MCP arguments JSON is invalid", e);
         }
     }
 

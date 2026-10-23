@@ -1,6 +1,8 @@
 package com.ouisani.aios.core.sandbox;
 
 import com.ouisani.aios.core.VfsManager;
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -15,7 +17,9 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /**
  * 本地执行后端 — 在宿主机文件系统直接执行的原生 BackendBase 实现。
@@ -48,13 +52,23 @@ public final class LocalBackend implements BackendBase {
     private static final Logger log = LoggerFactory.getLogger(LocalBackend.class);
 
     /** 单例 — 本地后端无状态，全局复用即可。 */
-    private static final LocalBackend INSTANCE = new LocalBackend();
+    private static final LocalBackend INSTANCE = new LocalBackend(LocalBackend::startNativeProcess);
+
+    private final ProcessStarter processStarter;
 
     public static LocalBackend instance() {
         return INSTANCE;
     }
 
-    private LocalBackend() {}
+    /** Package-private seam used by boundary tests; production uses the native starter below. */
+    LocalBackend(ProcessStarter processStarter) {
+        this.processStarter = Objects.requireNonNull(processStarter, "processStarter");
+    }
+
+    @FunctionalInterface
+    interface ProcessStarter {
+        Process start(String shell, String command, ExecOptions options) throws Exception;
+    }
 
     // ════════════════════════════════════════════════════════════════
     //  文件 I/O 原语
@@ -62,31 +76,12 @@ public final class LocalBackend implements BackendBase {
 
     @Override
     public boolean write_file(String path, String content) {
-        if (path == null || path.isBlank()) return false;
-        if (content == null) content = "";
-
-        VfsManager vfs = VfsManager.instance();
-        // 路径分类：VFS 托管路径（有物理映射或已是 VFS 节点）走 VfsManager；
-        //           其余视为宿主机路径，直接写物理文件系统。
-        boolean vfsManaged = (vfs.findPhysicalWorkspace(path) != null) || vfs.exists(path);
-        if (vfsManaged) {
-            try {
-                return vfs.writeText(path, content);
-            } catch (Exception e) {
-                log.warn("[LocalBackend] write_file 通过 VFS 失败 '{}': {}", path, e.getMessage());
-                return false;
-            }
-        }
-        // 宿主机路径直写 — 自动创建父目录
-        try {
-            Path p = Paths.get(path);
-            if (p.getParent() != null) Files.createDirectories(p.getParent());
-            Files.writeString(p, content, StandardCharsets.UTF_8);
-            return true;
-        } catch (IOException e) {
-            log.error("[LocalBackend] write_file 宿主机直写失败 '{}': {}", path, e.getMessage());
-            return false;
-        }
+        // This source-compatible compatibility primitive used to write both
+        // VFS and host files without an action identity.  Keep it available
+        // for old callers, but make the dangerous behavior impossible to
+        // reach from a raw backend.
+        log.warn("[LocalBackend] reason=canonical_file_write_required operation=write_file");
+        return false;
     }
 
     @Override
@@ -163,22 +158,8 @@ public final class LocalBackend implements BackendBase {
 
     @Override
     public boolean delete_path(String path) {
-        if (path == null || path.isBlank()) return false;
-        boolean vfsOk = false;
-        try {
-            // VFS 卸载节点（不删物理文件）
-            vfsOk = VfsManager.instance().unmount(path);
-        } catch (Exception ignored) {
-            // VFS 未初始化等
-        }
-        // 宿主机删除物理文件
-        boolean hostOk = false;
-        try {
-            hostOk = Files.deleteIfExists(Paths.get(path));
-        } catch (IOException e) {
-            log.warn("[LocalBackend] delete_path 宿主机删除失败 '{}': {}", path, e.getMessage());
-        }
-        return vfsOk || hostOk;
+        log.warn("[LocalBackend] reason=canonical_file_delete_required operation=delete_path");
+        return false;
     }
 
     @Override
@@ -205,22 +186,206 @@ public final class LocalBackend implements BackendBase {
         return Path.of(base, child).toString();
     }
 
+    /**
+     * Compatibility overload retained for source compatibility.  An action
+     * envelope plus a digest callback is not sufficient proof of an approved
+     * file mutation, so this overload is deliberately deny-only.
+     */
+    @Deprecated
+    public boolean write_file_governed(String path, String content,
+                                       ActionEnvelope action,
+                                       BooleanSupplier digestStillValid) {
+        log.warn("[LocalBackend] reason=governance_token_required operation=write_file");
+        return false;
+    }
+
+    /**
+     * Governed file write used by {@code GovernedFileBackend}.  The opaque
+     * token is issued only after ActionGate (and, when configured, the durable
+     * Action Ledger) has accepted the action. It is consumed immediately
+     * before this method reaches the VFS or host filesystem leaf.
+     */
+    public boolean write_file_governed(String path, String content,
+                                       ActionEnvelope action,
+                                       GovernedExecutionToken token,
+                                       BooleanSupplier digestStillValid) {
+        String denial = governedMutationDenial(path, action, token, digestStillValid);
+        if (denial != null) {
+            log.warn("[LocalBackend] reason={} operation=write_file", denial);
+            return false;
+        }
+        return writeFileAfterGovernance(path, content, action, token, digestStillValid);
+    }
+
+    /**
+     * Governed file delete used by {@code GovernedFileBackend}.  Raw
+     * {@link #delete_path(String)} remains deny-only for compatibility.
+     */
+    public boolean delete_path_governed(String path, ActionEnvelope action,
+                                        GovernedExecutionToken token,
+                                        BooleanSupplier digestStillValid) {
+        String denial = governedMutationDenial(path, action, token, digestStillValid);
+        if (denial != null) {
+            log.warn("[LocalBackend] reason={} operation=delete_path", denial);
+            return false;
+        }
+        if (!token.consume()) {
+            log.warn("[LocalBackend] reason=governance_token_reused operation=delete_path");
+            return false;
+        }
+        return deletePathAfterGovernance(path);
+    }
+
+    private boolean deletePathAfterGovernance(String path) {
+        if (path == null || path.isBlank()) return false;
+        boolean vfsOk = false;
+        try {
+            // VFS 卸载节点（不删物理文件）
+            vfsOk = VfsManager.instance().unmount(path);
+        } catch (Exception ignored) {
+            // VFS 未初始化等
+        }
+        // 宿主机删除物理文件
+        boolean hostOk = false;
+        try {
+            hostOk = Files.deleteIfExists(Paths.get(path));
+        } catch (IOException e) {
+            log.warn("[LocalBackend] reason=host_file_delete_failed operation=delete_path");
+        }
+        return vfsOk || hostOk;
+    }
+
+    private boolean writeFileAfterGovernance(String path, String content, ActionEnvelope action, GovernedExecutionToken token, BooleanSupplier digestStillValid) {
+        if (path == null || path.isBlank()) return false;
+        VfsManager vfs = VfsManager.instance();
+        boolean vfsManaged = (vfs.findPhysicalWorkspace(path) != null) || vfs.exists(path);
+        if (vfsManaged) {
+            return vfs.writeTextGoverned(path, content, action == null ? null : action.tenantId(),
+                    action, token, digestStillValid);
+        }
+        if (content == null) content = "";
+        // Host writes are intentionally kept in this exact leaf; the caller
+        // has already supplied the canonical identity, target and digest.
+        if (!token.consume()) {
+            log.warn("[LocalBackend] reason=governance_token_reused operation=write_file");
+            return false;
+        }
+        try {
+            Path p = Paths.get(path);
+            if (p.getParent() != null) Files.createDirectories(p.getParent());
+            Files.writeString(p, content, StandardCharsets.UTF_8);
+            return true;
+        } catch (IOException e) {
+            log.warn("[LocalBackend] reason=host_file_write_failed operation=write_file");
+            return false;
+        }
+    }
+
+    private static String governedMutationDenial(String path,
+                                                 ActionEnvelope action,
+                                                 GovernedExecutionToken token,
+                                                 BooleanSupplier digestStillValid) {
+        if (action == null) return "missing_action_envelope";
+        if (token == null) return "governance_token_required";
+        if (!token.matches(action)) return "governance_token_mismatch";
+        if (action.agentId() == null || action.agentId().isBlank()) {
+            return "missing_agent_identity";
+        }
+        if (action.workflowId() == null || action.workflowId().isBlank()) {
+            return "missing_workflow_identity";
+        }
+        if (action.isReadOnlyAction()) return "read_only_action_mutation";
+        if (action.isExpired(System.currentTimeMillis())) return "action_expired";
+        if (digestStillValid == null) return "missing_digest_validator";
+        try {
+            if (!digestStillValid.getAsBoolean()) return "action_digest_invalid";
+        } catch (RuntimeException e) {
+            return "action_digest_invalid";
+        }
+        if (path == null || path.isBlank()) return "missing_file_target";
+        if (action.target() == null || action.target().isBlank()) {
+            return "missing_file_target_scope";
+        }
+        return withinTarget(path, action.target()) ? null : "file_target_out_of_scope";
+    }
+
+    private static boolean withinTarget(String candidate, String target) {
+        String requested = normalizePath(candidate);
+        String scope = normalizePath(target);
+        return requested.equals(scope) || requested.startsWith(scope.endsWith("/") ? scope : scope + "/");
+    }
+
+    private static String normalizePath(String value) {
+        String normalized = value.trim().replace('\\', '/');
+        while (normalized.contains("//")) normalized = normalized.replace("//", "/");
+        if (normalized.length() > 1 && normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
+    }
+
     // ════════════════════════════════════════════════════════════════
     //  Shell 执行原语
     // ════════════════════════════════════════════════════════════════
 
     @Override
     public ExecResult exec_shell(String command, ExecOptions options) {
-        if (command == null || command.isBlank()) {
-            return ExecResult.error("Empty command");
-        }
-        if (options == null) options = ExecOptions.DEFAULT;
+        log.warn("[LocalBackend] reason=governance_context_required operation=exec_shell");
+        return ExecResult.error("shell_requires_governed_executor");
+    }
 
+    /**
+     * Shell execution reached only after the action facade has checked
+     * identity, expiry, digest and policy.  The opaque token is consumed here,
+     * immediately before the injected/native process starter, so a captured
+     * context cannot invoke the process twice.
+     */
+    public ExecResult exec_shell_governed(String command, ExecOptions options,
+                                          ActionEnvelope action,
+                                          GovernedExecutionToken token,
+                                          BooleanSupplier digestStillValid) {
+        if (action == null) return ExecResult.error("missing_action_envelope");
+        if (token == null) return ExecResult.error("governance_token_required");
+        if (!token.matches(action)) return ExecResult.error("governance_token_mismatch");
+        if (action.agentId() == null || action.agentId().isBlank()) {
+            return ExecResult.error("missing_agent_identity");
+        }
+        if (action.workflowId() == null || action.workflowId().isBlank()) {
+            return ExecResult.error("missing_workflow_identity");
+        }
+        if (action.isExpired(System.currentTimeMillis())) {
+            return ExecResult.error("action_expired");
+        }
+        if (digestStillValid == null) return ExecResult.error("missing_digest_validator");
+        try {
+            if (!digestStillValid.getAsBoolean()) return ExecResult.error("action_digest_invalid");
+        } catch (RuntimeException e) {
+            return ExecResult.error("action_digest_invalid");
+        }
+        if (command == null || command.isBlank()) return ExecResult.error("missing_shell_command");
+        if (!token.consume()) return ExecResult.error("governance_token_reused");
+        return execShellAfterGovernance(command, options);
+    }
+
+    /**
+     * Compatibility overload retained for non-product callers.  It is
+     * deliberately fail-closed because an action envelope plus a digest
+     * callback is not sufficient proof of an approved process invocation.
+     */
+    @Deprecated
+    public ExecResult exec_shell_governed(String command, ExecOptions options,
+                                          ActionEnvelope action,
+                                          BooleanSupplier digestStillValid) {
+        return ExecResult.error("governance_token_required");
+    }
+
+    private ExecResult execShellAfterGovernance(String command, ExecOptions options) {
+        if (options == null) options = ExecOptions.DEFAULT;
         try {
             // ── VFS 路径翻译：LLM 经 VFS 写文件（/factory/xxx.py），bash 在宿主机执行需翻译为物理路径 ──
             String translated = VfsManager.instance().translateVfsPathsInCommand(command);
             if (!translated.equals(command)) {
-                log.debug("[LocalBackend] VFS 路径已翻译: '{}' → '{}'", command, translated);
+                log.debug("[LocalBackend] VFS shell command translated");
             }
 
             String shell = ShellExecutableResolver.resolve("bash");
@@ -230,31 +395,13 @@ public final class LocalBackend implements BackendBase {
             if (ShellExecutableResolver.isGitBash(shell)) {
                 translated = translated.replace('\\', '/');
             }
-            ProcessBuilder pb = new ProcessBuilder(shell, "-c", translated);
-            ShellExecutableResolver.configureEnvironment(pb, shell);
-            if (options.workingDir() != null && !options.workingDir().isBlank()) {
-                pb.directory(new File(options.workingDir()));
-            }
-            if (options.redirectErrorStream()) {
-                pb.redirectErrorStream(true);
-            }
-
-            // ── 非交互式 shell 默认环境（防 sudo/apt 等命令等待输入死锁） ──
-            Map<String, String> env = pb.environment();
-            env.put("DEBIAN_FRONTEND", "noninteractive");
-            env.put("APT_KEY_DONT_WARN_ON_DANGEROUS_USAGE", "1");
-            env.put("PIP_NO_INPUT", "1");
-            // 调用方追加的环境变量（如 PYTHONPATH）
-            for (Map.Entry<String, String> e : options.env().entrySet()) {
-                env.put(e.getKey(), e.getValue());
-            }
 
             Process process;
             try {
-                process = pb.start();
+                process = processStarter.start(shell, translated, options);
             } catch (IOException e) {
-                log.error("[LocalBackend] 启动进程失败: {}", e.getMessage());
-                return ExecResult.error("Failed to start process: " + e.getMessage());
+                log.warn("[LocalBackend] reason=process_start_failed");
+                return ExecResult.error("process_start_failed");
             }
 
             // ── 异步读取 stdout —— 防止同步 readLine() 阻塞到进程退出导致超时失效 ──
@@ -299,10 +446,32 @@ public final class LocalBackend implements BackendBase {
             return ExecResult.failure(exitCode, result);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return ExecResult.error("Execution interrupted: " + e.getMessage());
+            return ExecResult.error("execution_interrupted");
         } catch (Exception e) {
-            return ExecResult.error("Execution failed: " + e.getMessage());
+            return ExecResult.error("process_execution_failed");
         }
+    }
+
+    /** The only production ProcessBuilder leaf for local shell execution. */
+    private static Process startNativeProcess(String shell, String translated, ExecOptions options) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(shell, "-c", translated);
+        ShellExecutableResolver.configureEnvironment(pb, shell);
+        if (options.workingDir() != null && !options.workingDir().isBlank()) {
+            pb.directory(new File(options.workingDir()));
+        }
+        if (options.redirectErrorStream()) {
+            pb.redirectErrorStream(true);
+        }
+
+        // ── 非交互式 shell 默认环境（防 sudo/apt 等命令等待输入死锁） ──
+        Map<String, String> env = pb.environment();
+        env.put("DEBIAN_FRONTEND", "noninteractive");
+        env.put("APT_KEY_DONT_WARN_ON_DANGEROUS_USAGE", "1");
+        env.put("PIP_NO_INPUT", "1");
+        for (Map.Entry<String, String> e : options.env().entrySet()) {
+            env.put(e.getKey(), e.getValue());
+        }
+        return pb.start();
     }
 
     private static String truncate(String s, int maxLen) {

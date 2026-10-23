@@ -20,6 +20,10 @@ package com.ouisani.aios.core.config;
  */
 public final class AiosPaths {
 
+    private static volatile NeuronConfig configuredConfig;
+    private static final java.util.concurrent.atomic.AtomicBoolean LEGACY_WARNING_PRINTED =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     private AiosPaths() {}
 
     // ════════════════════════════════════════════════════════════════
@@ -29,34 +33,74 @@ public final class AiosPaths {
     /**
      * AIOS 安装根目录。
      * <p>
-     * 解析优先级：{@code AIOS_HOME} 环境变量 → {@code aios.home} 系统属性 → {@code ~/aios-java}
+     * 解析优先级：已加载的 NeuronConfig → {@code AIOS_HOME} 环境变量
+     * → {@code aios.home} 系统属性 → {@code ~/.aios}。
+     *
+     * <p>旧版本会把包含 pom.xml 的源码目录当作默认根目录。该行为不再作为新默认值；
+     * 如果检测到旧源码根数据，只发出兼容告警，不移动或删除数据。</p>
      */
     public static String aiosHome() {
+        NeuronConfig config = configuredConfig;
+        if (config != null) {
+            return config.dataRoot().toString();
+        }
         String home = envOrProp("AIOS_HOME", "aios.home");
         if (home != null && !home.isEmpty()) return home;
-        // 尝试基于项目目录自动检测
-        String projectDir = detectProjectRoot();
-        if (projectDir != null) return projectDir;
-        return System.getProperty("user.home") + "/aios-java";
+        warnIfLegacySourceRootDataExists();
+        return defaultAiosHome();
     }
 
     /**
-     * 自动检测项目根目录：从 classpath 向上查找包含 pom.xml 的目录。
+     * 供 NeuronConfig 使用的安全默认根目录。
      */
-    private static String detectProjectRoot() {
-        // 优先检查当前工作目录
+    public static String defaultAiosHome() {
+        return java.nio.file.Path.of(System.getProperty("user.home", "."))
+                .resolve(".aios").toAbsolutePath().normalize().toString();
+    }
+
+    /**
+     * 启动后由兼容 facade 委托到一次加载的不可变配置。
+     */
+    public static void configure(NeuronConfig config) {
+        configuredConfig = java.util.Objects.requireNonNull(config, "config");
+    }
+
+    /**
+     * 返回旧版本可能使用的源码根目录；只用于兼容诊断。
+     */
+    public static String legacyProjectRoot() {
         String cwd = System.getProperty("user.dir");
-        if (cwd != null && java.nio.file.Files.exists(java.nio.file.Path.of(cwd, "pom.xml"))) {
-            return cwd;
+        if (cwd == null) return null;
+        java.nio.file.Path current = java.nio.file.Path.of(cwd).toAbsolutePath().normalize();
+        if (java.nio.file.Files.isRegularFile(current.resolve("pom.xml"))) {
+            return current.toString();
         }
-        // 检查父目录
-        if (cwd != null) {
-            java.nio.file.Path parent = java.nio.file.Path.of(cwd).getParent();
-            if (parent != null && java.nio.file.Files.exists(parent.resolve("pom.xml"))) {
-                return parent.toString();
-            }
+        java.nio.file.Path parent = current.getParent();
+        if (parent != null && java.nio.file.Files.isRegularFile(parent.resolve("pom.xml"))) {
+            return parent.toString();
         }
         return null;
+    }
+
+    /**
+     * 判断旧源码根目录是否仍有数据。不会创建、移动或删除任何文件。
+     */
+    public static boolean legacySourceRootDataDetected() {
+        String root = legacyProjectRoot();
+        if (root == null) return false;
+        java.nio.file.Path path = java.nio.file.Path.of(root);
+        return java.nio.file.Files.exists(path.resolve(".aios"))
+                || java.nio.file.Files.exists(path.resolve("workspaces"))
+                || java.nio.file.Files.exists(path.resolve("continuations.json"))
+                || java.nio.file.Files.exists(path.resolve("data"));
+    }
+
+    private static void warnIfLegacySourceRootDataExists() {
+        if (legacySourceRootDataDetected()
+                && LEGACY_WARNING_PRINTED.compareAndSet(false, true)) {
+            System.err.println("[AiosPaths] 发现旧源码根目录运行数据；新默认根为 "
+                    + defaultAiosHome() + "，未移动或删除旧数据。");
+        }
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -158,13 +202,20 @@ public final class AiosPaths {
 
     /** .env 配置文件路径 */
     public static String envFile() {
+        NeuronConfig config = configuredConfig;
+        if (config != null && config.configFile() != null) {
+            return config.configFile().toString();
+        }
         String envPath = resolve("AIOS_ENV_FILE", "aios.env.file", null);
         if (envPath != null) return envPath;
-        // 优先查找项目根目录下的 .env
         String home = aiosHome();
         if (java.nio.file.Files.exists(java.nio.file.Path.of(home, ".env"))) {
             return home + "/.env";
         }
+        // A source checkout's .env is never an implicit credential source.
+        // Operators who intentionally use the deprecated dotenv compatibility
+        // path must set AIOS_ENV_FILE explicitly; otherwise keep the lookup in
+        // the user data root only.
         return System.getProperty("user.home") + "/.aios/.env";
     }
 
@@ -229,7 +280,20 @@ public final class AiosPaths {
 
     /** 记忆持久化目录 */
     public static String memoryDbDir() {
+        NeuronConfig config = configuredConfig;
+        if (config != null && config.databasePath().getParent() != null) {
+            return config.databasePath().getParent().toString();
+        }
         return resolve("AIOS_MEMORY_DB", "aios.memory.db", aiosHome() + "/var/db/memory");
+    }
+
+    /** 兼容旧静态读取点的 SQLite 数据库文件路径。 */
+    public static String memoryDatabasePath() {
+        NeuronConfig config = configuredConfig;
+        if (config != null) {
+            return config.databasePath().toString();
+        }
+        return java.nio.file.Path.of(memoryDbDir(), "aios-memory.sqlite3").toString();
     }
 
     /**

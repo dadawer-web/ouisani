@@ -108,11 +108,11 @@ public class ComputerUseTool implements Tool<ComputerUseTool.Input> {
                 // ── 窗口管理与辅助 ──
                 case "get_mouse_position" -> handleGetMousePosition();
                 case "get_pixel_color" -> handleGetPixelColor(input);
-                case "list_windows" -> handleListWindows();
-                case "activate_window" -> handleActivateWindow(input);
-                case "close_window" -> handleCloseWindow(input);
-                case "minimize_window" -> handleMinimizeWindow(input);
-                case "maximize_window" -> handleMaximizeWindow(input);
+                case "list_windows" -> handleListWindows(context);
+                case "activate_window" -> handleActivateWindow(input, context);
+                case "close_window" -> handleCloseWindow(input, context);
+                case "minimize_window" -> handleMinimizeWindow(input, context);
+                case "maximize_window" -> handleMaximizeWindow(input, context);
                 default -> ToolOutput.fail("Unknown action: " + input.action());
             };
         } catch (SecurityException e) {
@@ -259,47 +259,52 @@ public class ComputerUseTool implements Tool<ComputerUseTool.Input> {
         return ToolOutput.ok("Pixel color at (" + input.x() + ", " + input.y() + "): " + color);
     }
 
-    private ToolOutput handleListWindows() {
-        String windows = rpa.listWindows(token);
+    private ToolOutput handleListWindows(ToolContext context) {
+        String windows = rpa.listWindowsGoverned(token,
+                context == null ? null : context.governedExecutionToken());
         return ToolOutput.ok("Open windows:\n" + windows);
     }
 
-    private ToolOutput handleActivateWindow(Input input) {
+    private ToolOutput handleActivateWindow(Input input, ToolContext context) {
         String title = input.text();
         if (title == null || title.isBlank()) {
             return ToolOutput.fail("Window title (text field) is required for activate_window");
         }
-        boolean ok = rpa.activateWindow(token, title);
+        boolean ok = rpa.activateWindowGoverned(token, title,
+                context == null ? null : context.governedExecutionToken());
         return ok ? ToolOutput.ok("Window activated: " + title)
                   : ToolOutput.fail("Failed to activate window: " + title + " (not found or wmctrl not installed)");
     }
 
-    private ToolOutput handleCloseWindow(Input input) {
+    private ToolOutput handleCloseWindow(Input input, ToolContext context) {
         String title = input.text();
         if (title == null || title.isBlank()) {
             return ToolOutput.fail("Window title (text field) is required for close_window");
         }
-        boolean ok = rpa.closeWindow(token, title);
+        boolean ok = rpa.closeWindowGoverned(token, title,
+                context == null ? null : context.governedExecutionToken());
         return ok ? ToolOutput.ok("Window closed: " + title)
                   : ToolOutput.fail("Failed to close window: " + title);
     }
 
-    private ToolOutput handleMinimizeWindow(Input input) {
+    private ToolOutput handleMinimizeWindow(Input input, ToolContext context) {
         String title = input.text();
         if (title == null || title.isBlank()) {
             return ToolOutput.fail("Window title (text field) is required for minimize_window");
         }
-        boolean ok = rpa.minimizeWindow(token, title);
+        boolean ok = rpa.minimizeWindowGoverned(token, title,
+                context == null ? null : context.governedExecutionToken());
         return ok ? ToolOutput.ok("Window minimized: " + title)
                   : ToolOutput.fail("Failed to minimize window: " + title);
     }
 
-    private ToolOutput handleMaximizeWindow(Input input) {
+    private ToolOutput handleMaximizeWindow(Input input, ToolContext context) {
         String title = input.text();
         if (title == null || title.isBlank()) {
             return ToolOutput.fail("Window title (text field) is required for maximize_window");
         }
-        boolean ok = rpa.maximizeWindow(token, title);
+        boolean ok = rpa.maximizeWindowGoverned(token, title,
+                context == null ? null : context.governedExecutionToken());
         return ok ? ToolOutput.ok("Window maximized: " + title)
                   : ToolOutput.fail("Failed to maximize window: " + title);
     }

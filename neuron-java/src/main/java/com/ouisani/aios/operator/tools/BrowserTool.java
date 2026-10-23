@@ -135,14 +135,14 @@ public class BrowserTool implements Tool<BrowserTool.Input> {
 
         try {
             return switch (action) {
-                case "navigate" -> executeNavigate(input);
-                case "click_element" -> executeClickElement(input);
-                case "type_text" -> executeTypeText(input);
-                case "extract_text" -> executeExtractText(input);
-                case "execute_script" -> executeScript(input);
-                case "get_page_source" -> executeGetPageSource();
-                case "wait_for_element" -> executeWaitForElement(input);
-                case "screenshot" -> executeScreenshot();
+                case "navigate" -> executeNavigate(input, context);
+                case "click_element" -> executeClickElement(input, context);
+                case "type_text" -> executeTypeText(input, context);
+                case "extract_text" -> executeExtractText(input, context);
+                case "execute_script" -> executeScript(input, context);
+                case "get_page_source" -> executeGetPageSource(context);
+                case "wait_for_element" -> executeWaitForElement(input, context);
+                case "screenshot" -> executeScreenshot(context);
                 case "get_active_tab" -> executeGetActiveTab();
                 case "list_tabs" -> executeListTabs();
                 default -> ToolOutput.fail("Unknown browser action: " + action);
@@ -157,27 +157,27 @@ public class BrowserTool implements Tool<BrowserTool.Input> {
     //  动作实现
     // ════════════════════════════════════════════════════════════════
 
-    private ToolOutput executeNavigate(Input input) {
+    private ToolOutput executeNavigate(Input input, ToolContext context) {
         if (input.url() == null || input.url().isBlank()) {
             return ToolOutput.fail("URL is required for navigate action");
         }
         String command = buildCommand("navigate", """
                 {"action":"navigate","url":"%s"}""".stripIndent().formatted(
                         escapeJson(input.url())));
-        return sendCommandAndWait(command, "navigate");
+        return sendCommandAndWait(command, "navigate", context);
     }
 
-    private ToolOutput executeClickElement(Input input) {
+    private ToolOutput executeClickElement(Input input, ToolContext context) {
         if (input.selector() == null || input.selector().isBlank()) {
             return ToolOutput.fail("CSS selector is required for click_element action");
         }
         String command = buildCommand("click_element", """
                 {"action":"click_element","selector":"%s"}""".stripIndent().formatted(
                         escapeJson(input.selector())));
-        return sendCommandAndWait(command, "click_element");
+        return sendCommandAndWait(command, "click_element", context);
     }
 
-    private ToolOutput executeTypeText(Input input) {
+    private ToolOutput executeTypeText(Input input, ToolContext context) {
         if (input.selector() == null || input.selector().isBlank()) {
             return ToolOutput.fail("CSS selector is required for type_text action");
         }
@@ -187,10 +187,10 @@ public class BrowserTool implements Tool<BrowserTool.Input> {
         String command = buildCommand("type_text", """
                 {"action":"type_text","selector":"%s","text":"%s"}""".stripIndent().formatted(
                         escapeJson(input.selector()), escapeJson(input.text())));
-        return sendCommandAndWait(command, "type_text");
+        return sendCommandAndWait(command, "type_text", context);
     }
 
-    private ToolOutput executeExtractText(Input input) {
+    private ToolOutput executeExtractText(Input input, ToolContext context) {
         String selector = input.selector();
         String command;
         if (selector != null && !selector.isBlank()) {
@@ -201,26 +201,26 @@ public class BrowserTool implements Tool<BrowserTool.Input> {
             command = buildCommand("extract_text", """
                     {"action":"extract_text"}""");
         }
-        return sendCommandAndWait(command, "extract_text");
+        return sendCommandAndWait(command, "extract_text", context);
     }
 
-    private ToolOutput executeScript(Input input) {
+    private ToolOutput executeScript(Input input, ToolContext context) {
         if (input.script() == null || input.script().isBlank()) {
             return ToolOutput.fail("Script is required for execute_script action");
         }
         String command = buildCommand("execute_script", """
                 {"action":"execute_script","script":"%s"}""".stripIndent().formatted(
                         escapeJson(input.script())));
-        return sendCommandAndWait(command, "execute_script");
+        return sendCommandAndWait(command, "execute_script", context);
     }
 
-    private ToolOutput executeGetPageSource() {
+    private ToolOutput executeGetPageSource(ToolContext context) {
         String command = buildCommand("get_page_source", """
                 {"action":"get_page_source"}""");
-        return sendCommandAndWait(command, "get_page_source");
+        return sendCommandAndWait(command, "get_page_source", context);
     }
 
-    private ToolOutput executeWaitForElement(Input input) {
+    private ToolOutput executeWaitForElement(Input input, ToolContext context) {
         if (input.selector() == null || input.selector().isBlank()) {
             return ToolOutput.fail("CSS selector is required for wait_for_element action");
         }
@@ -228,13 +228,13 @@ public class BrowserTool implements Tool<BrowserTool.Input> {
         String command = buildCommand("wait_for_element", """
                 {"action":"wait_for_element","selector":"%s","timeout_ms":%d}""".stripIndent().formatted(
                         escapeJson(input.selector()), timeoutMs));
-        return sendCommandAndWait(command, "wait_for_element");
+        return sendCommandAndWait(command, "wait_for_element", context);
     }
 
-    private ToolOutput executeScreenshot() {
+    private ToolOutput executeScreenshot(ToolContext context) {
         String command = buildCommand("screenshot", """
                 {"action":"screenshot"}""");
-        return sendCommandAndWait(command, "screenshot");
+        return sendCommandAndWait(command, "screenshot", context);
     }
 
     private ToolOutput executeGetActiveTab() {
@@ -265,12 +265,13 @@ public class BrowserTool implements Tool<BrowserTool.Input> {
      * <p>
      * 使用 CompletableFuture 实现异步等待，超时后返回失败。
      */
-    private ToolOutput sendCommandAndWait(String command, String actionName) {
+    private ToolOutput sendCommandAndWait(String command, String actionName, ToolContext context) {
         // 创建响应等待 Future
         pendingResponse = new CompletableFuture<>();
 
         // 通过 ChromeBridgeNode 发送命令
-        boolean sent = bridge.write(command);
+        boolean sent = bridge.writeGoverned(command,
+                context == null ? null : context.governedExecutionToken());
         if (!sent) {
             pendingResponse = null;
             return ToolOutput.fail("Failed to send command to browser: no active session");

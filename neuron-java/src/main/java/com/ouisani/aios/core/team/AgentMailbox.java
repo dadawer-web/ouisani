@@ -44,10 +44,39 @@ public class AgentMailbox {
     }
 
     /**
-     * 投递邮件 — 其他 Agent 往此信箱发送消息。
-     * 非阻塞，立即返回。
+     * Legacy delivery is deliberately fail-closed.
+     *
+     * <p>A bare {@link MailMessage} carries no Organization, Run,
+     * source-AgentInstance or sequence facts.  It must never be allowed to
+     * become an in-process mailbox fact.  Canonical callers use
+     * {@link #deliverCanonical(MailMessage, CanonicalDelivery)}.</p>
+     *
+     * @deprecated use {@link #deliverCanonical(MailMessage, CanonicalDelivery)}
      */
+    @Deprecated
     public void deliver(MailMessage message) {
+        throw new IllegalStateException("AGENT_MAILBOX_CANONICAL_CONTEXT_REQUIRED");
+    }
+
+    /**
+     * Projects an already accepted canonical message into this compatibility
+     * mailbox.  The context is retained at the leaf so a future caller cannot
+     * accidentally replace the canonical projection with a bare message.
+     *
+     * @return {@code true} when the message was accepted into this mailbox;
+     *         {@code false} when the projection does not match the mailbox
+     *         owner or sender facts
+     */
+    public boolean deliverCanonical(MailMessage message, CanonicalDelivery delivery) {
+        if (message == null || delivery == null || !delivery.matches(message, ownerId)) {
+            log.warn("[Mailbox] canonical delivery rejected: context mismatch");
+            return false;
+        }
+        enqueue(message);
+        return true;
+    }
+
+    private void enqueue(MailMessage message) {
         inbox.offer(message);
         int currentSize = inbox.size();
         if (currentSize > peakSize) {
@@ -64,6 +93,40 @@ public class AgentMailbox {
             );
             com.ouisani.aios.core.network.EventBus.instance().broadcast("sys.telemetry.events", payload);
         } catch (Exception ignore) {}
+    }
+
+    /** Minimal immutable context retained with a canonical mailbox projection. */
+    public record CanonicalDelivery(String messageId,
+                                    String organizationId,
+                                    String runId,
+                                    String sourceAgentInstanceId,
+                                    String receiverId,
+                                    long sequence) {
+        public CanonicalDelivery {
+            requireStableId(messageId, "messageId");
+            requireStableId(organizationId, "organizationId");
+            requireStableId(runId, "runId");
+            requireStableId(sourceAgentInstanceId, "sourceAgentInstanceId");
+            requireStableId(receiverId, "receiverId");
+            if (sequence < 1) {
+                throw new IllegalArgumentException("sequence must be positive");
+            }
+        }
+
+        private boolean matches(MailMessage message, String expectedReceiverId) {
+            return message != null
+                    && expectedReceiverId != null
+                    && receiverId.equals(expectedReceiverId)
+                    && sourceAgentInstanceId.equals(message.getSenderId())
+                    && receiverId.equals(message.getReceiverId())
+                    && !sourceAgentInstanceId.equals(receiverId);
+        }
+
+        private static void requireStableId(String value, String field) {
+            if (value == null || value.isBlank() || !value.equals(value.trim())) {
+                throw new IllegalArgumentException(field + " must be a non-blank stable id");
+            }
+        }
     }
 
     /**

@@ -47,6 +47,9 @@ public class GlobTool implements Tool<GlobTool.Input> {
 
     @Override
     public ToolOutput call(Input input, ToolContext context) {
+        if (context == null || !context.backend().isGoverned()) {
+            return ToolOutput.fail("shell_requires_governed_executor");
+        }
         try {
             // Build find command line — shell-quote path and pattern to avoid injection
             StringBuilder cmd = new StringBuilder("find ");

@@ -3,6 +3,7 @@ package com.ouisani.aios.core.memory;
 import com.ouisani.aios.core.memory.providers.MemoryDomain;
 import com.ouisani.aios.core.memory.providers.MemoryProvider;
 import com.ouisani.aios.core.memory.providers.MemoryRecord;
+import com.ouisani.aios.core.memory.providers.PersistentMemoryProvider;
 import com.ouisani.aios.core.memory.MemoryLayer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,6 +56,34 @@ public class VersionedMemoryStore {
      */
     public VersionedMemoryStore(MemoryProvider delegate) {
         this.delegate = Objects.requireNonNull(delegate, "delegate provider must not be null");
+        restorePersistentMetadata();
+    }
+
+    /** Rebuild current/history indexes from a durable provider at startup. */
+    private void restorePersistentMetadata() {
+        if (!(delegate instanceof PersistentMemoryProvider persistent)) return;
+        int restored = 0;
+        for (Map.Entry<String, List<MemoryRecord>> agent : persistent.loadAllRecords().entrySet()) {
+            Map<String, List<MemoryRecord>> byKey = new java.util.LinkedHashMap<>();
+            for (MemoryRecord record : agent.getValue()) {
+                if (record.key() == null || record.key().isBlank()) continue;
+                byKey.computeIfAbsent(record.key(), ignored -> new ArrayList<>()).add(record);
+            }
+            for (Map.Entry<String, List<MemoryRecord>> records : byKey.entrySet()) {
+                records.getValue().sort(java.util.Comparator
+                        .comparingLong(MemoryRecord::version)
+                        .thenComparingLong(MemoryRecord::timestamp));
+                List<MemoryRecord> ordered = records.getValue();
+                MemoryRecord current = ordered.get(ordered.size() - 1);
+                List<MemoryRecord> history = new CopyOnWriteArrayList<>(
+                        ordered.subList(0, ordered.size() - 1));
+                versionTable.put(compositeKey(agent.getKey(), records.getKey()),
+                        new VersionedEntry(current, history));
+                restored++;
+            }
+        }
+        log.info("[VersionedMemoryStore] restored {} current records from {}",
+                restored, persistent.providerName());
     }
 
     /**
@@ -329,6 +358,12 @@ public class VersionedMemoryStore {
         Objects.requireNonNull(agentId, "agentId must not be null");
         Objects.requireNonNull(key, "key must not be null");
         VersionedEntry removed = versionTable.remove(compositeKey(agentId, key));
+        if (removed != null && delegate instanceof PersistentMemoryProvider persistent
+                && !persistent.deleteKey(agentId, key)) {
+            // Keep the runtime view consistent with durable state if deletion failed.
+            versionTable.put(compositeKey(agentId, key), removed);
+            return false;
+        }
         if (log.isDebugEnabled()) {
             log.debug("[VersionedMemoryStore] delete: agent='{}', key='{}', existed={}",
                     agentId, key, removed != null);
@@ -340,6 +375,26 @@ public class VersionedMemoryStore {
     public MemoryProvider delegate() {
         return delegate;
     }
+
+    /** Provider/runtime diagnostics surfaced by the Memory Viewer API. */
+    public MemoryStoreStatus status() {
+        if (delegate instanceof PersistentMemoryProvider persistent) {
+            return new MemoryStoreStatus(delegate.providerName(), true,
+                    persistent.currentRecordCount(), persistent.lastWriteAt(),
+                    persistent.lastWriteStatus(), persistent.lastWriteError(),
+                    persistent.storageLocation());
+        }
+        long count = versionTable.size();
+        long lastWrite = versionTable.values().stream()
+                .mapToLong(entry -> entry.current.timestamp()).max().orElse(0L);
+        return new MemoryStoreStatus(delegate.providerName(), false, count, lastWrite,
+                lastWrite > 0 ? "SUCCESS" : "NEVER", null, null);
+    }
+
+    public record MemoryStoreStatus(String provider, boolean persistent,
+                                    long totalRecordCount, long lastWriteAt,
+                                    String lastWriteStatus, String lastWriteError,
+                                    String storageLocation) {}
 
     // ── P3：全局 primary store 引用（供 MemoryViewerRoutes 等 HTTP 路由访问） ──
 
