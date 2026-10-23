@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AIOS_API_URL } from "../config";
+import { apiClient } from "../lib/api";
 import {
   Activity,
   Cpu,
@@ -35,16 +35,9 @@ export default function KernelStatusBar() {
   useEffect(() => {
     const poll = async () => {
       try {
-        const res = await fetch(`${AIOS_API_URL}/api/kernel/status`, {
-          headers: { Authorization: "Bearer AIOS-SUPER-SECRET-KEY" },
-        });
-        if (res.ok) {
-          const data: KernelStatus = await res.json();
-          setStatus(data);
-          setConnected(true);
-        } else {
-          setConnected(false);
-        }
+        const data = await apiClient.get<KernelStatus>("/api/kernel/status");
+        setStatus(data);
+        setConnected(true);
       } catch {
         setConnected(false);
       }

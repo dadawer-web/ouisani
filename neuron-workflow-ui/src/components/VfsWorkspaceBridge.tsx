@@ -1,8 +1,6 @@
 import { useState, useCallback, useRef } from "react";
 import { Upload, FileText, Download, FolderTree, X, Loader2, CheckCircle2, AlertCircle } from "lucide-react";
-import { AIOS_API_URL } from "@/config";
-
-const AIOS_TOKEN = "AIOS-SUPER-SECRET-KEY";
+import { apiClient } from "@/lib/api";
 
 interface VfsFile {
   path: string;
@@ -83,9 +81,8 @@ export default function VfsWorkspaceBridge() {
         formData.append("file", file);
 
         const isZip = file.name.toLowerCase().endsWith(".zip");
-        const url = `${AIOS_API_URL}/api/vfs/upload?taskId=${encodeURIComponent(taskId)}&token=${AIOS_TOKEN}${!isZip ? `&filename=${encodeURIComponent(file.name)}` : ""}`;
-
-        const response = await fetch(url, {
+        const url = `/api/vfs/upload?taskId=${encodeURIComponent(taskId)}${!isZip ? `&filename=${encodeURIComponent(file.name)}` : ""}`;
+        const response = await apiClient.raw(url, {
           method: "POST",
           body: file, // 直接发送文件二进制
         });
@@ -115,19 +112,14 @@ export default function VfsWorkspaceBridge() {
   const browseVfs = async (path: string) => {
     setBrowsing(true);
     try {
-      const response = await fetch(
-        `${AIOS_API_URL}/api/vfs/list?path=${encodeURIComponent(path)}&token=${AIOS_TOKEN}`
+      const fileList = await apiClient.get<string[]>(
+        `/api/vfs/list?path=${encodeURIComponent(path)}`,
       );
-      if (response.ok) {
-        const fileList: string[] = await response.json();
-        const vfsFiles: VfsFile[] = fileList.map((p) => ({
-          path: p,
-          name: p.substring(p.lastIndexOf("/") + 1),
-        }));
-        setFiles(vfsFiles);
-      } else {
-        setFiles([]);
-      }
+      const vfsFiles: VfsFile[] = fileList.map((p) => ({
+        path: p,
+        name: p.substring(p.lastIndexOf("/") + 1),
+      }));
+      setFiles(vfsFiles);
     } catch {
       setFiles([]);
     } finally {
@@ -140,16 +132,12 @@ export default function VfsWorkspaceBridge() {
     setLoadingPreview(true);
     setPreviewPath(path);
     try {
-      const response = await fetch(
-        `${AIOS_API_URL}/api/vfs/read?path=${encodeURIComponent(path)}&token=${AIOS_TOKEN}`
+      const text = await apiClient.get<string>(
+        `/api/vfs/read?path=${encodeURIComponent(path)}`,
+        { responseType: "text" },
       );
-      if (response.ok) {
-        const text = await response.text();
-        setEditContent(text);
-        setSaveResult(null);
-      } else {
-        setEditContent("");
-      }
+      setEditContent(text);
+      setSaveResult(null);
     } catch {
       setEditContent("");
     } finally {
@@ -162,13 +150,11 @@ export default function VfsWorkspaceBridge() {
     setSaving(true);
     setSaveResult(null);
     try {
-      const response = await fetch(`${AIOS_API_URL}/api/vfs/write?token=${AIOS_TOKEN}`, {
+      const result = await apiClient.request<{ success?: boolean; error?: string; requestId?: string }>("/api/vfs/write", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: previewPath, content: editContent, agentId: "ui-ide" }),
       });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok || !result.success) throw new Error(result.error || `保存失败 (${response.status})`);
+      if (!result.success) throw new Error(result.error || "保存失败");
       setSaveResult(`已保存并进入 Diff Review${result.requestId ? ` · ${result.requestId}` : ""}`);
     } catch (e) {
       setSaveResult(e instanceof Error ? e.message : "保存失败");
@@ -178,9 +164,14 @@ export default function VfsWorkspaceBridge() {
   };
 
   // ── 下载文件 ──
-  const downloadFile = (path: string) => {
-    const url = `${AIOS_API_URL}/api/vfs/download?path=${encodeURIComponent(path)}&token=${AIOS_TOKEN}`;
-    window.open(url, "_blank");
+  const downloadFile = async (path: string) => {
+    const response = await apiClient.raw(`/api/vfs/download?path=${encodeURIComponent(path)}`);
+    const url = URL.createObjectURL(await response.blob());
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = path.substring(path.lastIndexOf("/") + 1) || "download";
+    anchor.click();
+    URL.revokeObjectURL(url);
   };
 
   return (

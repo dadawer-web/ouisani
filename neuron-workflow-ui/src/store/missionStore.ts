@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { AIOS_API_URL } from "../config";
+import { apiClient } from "../lib/api";
 
 export type MissionStatus =
   | "ACTIVE"
@@ -56,16 +56,11 @@ interface MissionState {
   addApproval: (missionId: string, approval: Partial<MissionApproval> & { requestId: string }) => Promise<void>;
 }
 
-const TOKEN = "AIOS-SUPER-SECRET-KEY";
-const endpoint = (path: string) => `${AIOS_API_URL}${path}${path.includes("?") ? "&" : "?"}token=${TOKEN}`;
-
-async function request(path: string, init?: RequestInit) {
-  const response = await fetch(endpoint(path), {
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return apiClient.request<T>(path, {
     ...init,
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}`, ...(init?.headers ?? {}) },
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
-  if (!response.ok) throw new Error(`Mission API HTTP ${response.status}`);
-  return response.json();
 }
 
 export const useMissionStore = create<MissionState>((set) => ({
@@ -75,7 +70,7 @@ export const useMissionStore = create<MissionState>((set) => ({
 
   fetchMissions: async () => {
     try {
-      const data = await request("/api/missions");
+      const data = await request<Mission[]>("/api/missions");
       set({ missions: Array.isArray(data) ? data : [], loading: false, error: null });
     } catch (error) {
       set({ loading: false, error: error instanceof Error ? error.message : "Mission service unavailable" });
@@ -85,7 +80,7 @@ export const useMissionStore = create<MissionState>((set) => ({
   createMission: async (goal) => {
     if (!goal.trim()) return null;
     try {
-      const mission = await request("/api/missions", { method: "POST", body: JSON.stringify({ goal: goal.trim() }) });
+      const mission = await request<Mission>("/api/missions", { method: "POST", body: JSON.stringify({ goal: goal.trim() }) });
       set((state) => ({ missions: [mission, ...state.missions], error: null }));
       return mission as Mission;
     } catch (error) {
@@ -96,7 +91,7 @@ export const useMissionStore = create<MissionState>((set) => ({
 
   updateMission: async (missionId, patch) => {
     try {
-      const mission = await request(`/api/missions/${encodeURIComponent(missionId)}`, { method: "PATCH", body: JSON.stringify(patch) });
+      const mission = await request<Mission>(`/api/missions/${encodeURIComponent(missionId)}`, { method: "PATCH", body: JSON.stringify(patch) });
       set((state) => ({ missions: state.missions.map((item) => item.missionId === missionId ? mission : item), error: null }));
     } catch (error) {
       set({ error: error instanceof Error ? error.message : "Mission update failed" });
@@ -105,7 +100,7 @@ export const useMissionStore = create<MissionState>((set) => ({
 
   attachRun: async (missionId, runId) => {
     try {
-      const mission = await request(`/api/missions/${encodeURIComponent(missionId)}/runs`, { method: "POST", body: JSON.stringify({ runId }) });
+      const mission = await request<Mission>(`/api/missions/${encodeURIComponent(missionId)}/runs`, { method: "POST", body: JSON.stringify({ runId }) });
       set((state) => ({ missions: state.missions.map((item) => item.missionId === missionId ? mission : item) }));
     } catch (error) {
       set({ error: error instanceof Error ? error.message : "Run could not be linked" });
@@ -114,7 +109,7 @@ export const useMissionStore = create<MissionState>((set) => ({
 
   addApproval: async (missionId, approval) => {
     try {
-      const mission = await request(`/api/missions/${encodeURIComponent(missionId)}/approvals`, { method: "POST", body: JSON.stringify(approval) });
+      const mission = await request<Mission>(`/api/missions/${encodeURIComponent(missionId)}/approvals`, { method: "POST", body: JSON.stringify(approval) });
       set((state) => ({ missions: state.missions.map((item) => item.missionId === missionId ? mission : item) }));
     } catch {
       // Permission stream remains usable if a mission read-model is temporarily unavailable.

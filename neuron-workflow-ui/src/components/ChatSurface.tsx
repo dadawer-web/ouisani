@@ -20,8 +20,8 @@ import AgentViewport from "@/components/AgentViewport";
 import ChatComposer, { type ComposerMode } from "@/components/ChatComposer";
 import SystemLogRail from "@/components/SystemLogRail";
 import PermissionApprovalPopup from "@/components/PermissionApprovalPopup";
-import { AIOS_API_URL } from "@/config";
 import { cn } from "@/lib/utils";
+import { apiClient } from "@/lib/api";
 import { useMissionStore } from "@/store/missionStore";
 
 // ════════════════════════════════════════════════════════════════
@@ -518,10 +518,9 @@ function ArtifactsCard({ workflowId }: { workflowId: string }) {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetch(
-      `${AIOS_API_URL}/api/artifacts/${encodeURIComponent(workflowId)}?token=AIOS-SUPER-SECRET-KEY`,
+    apiClient.get<{ files?: ArtifactFile[] }>(
+      `/api/artifacts/${encodeURIComponent(workflowId)}`,
     )
-      .then((r) => (r.ok ? r.json() : Promise.reject(`HTTP ${r.status}`)))
       .then((d) => {
         if (!cancelled) {
           setFiles(d.files ?? []);
@@ -549,11 +548,9 @@ function ArtifactsCard({ workflowId }: { workflowId: string }) {
     setContent(null);
     setContentLoading(true);
     try {
-      const r = await fetch(
-        `${AIOS_API_URL}/api/artifacts/${encodeURIComponent(workflowId)}/file?name=${encodeURIComponent(name)}&token=AIOS-SUPER-SECRET-KEY`,
+      const d = await apiClient.get<{ content?: string; error?: string }>(
+        `/api/artifacts/${encodeURIComponent(workflowId)}/file?name=${encodeURIComponent(name)}`,
       );
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
       setContent(d.content ?? "");
     } catch (e) {
       setContent(`✗ ${errorMessage(e)}`);

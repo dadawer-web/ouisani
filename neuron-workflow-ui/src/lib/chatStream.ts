@@ -1,4 +1,4 @@
-import { AIOS_API_URL } from "../config";
+import { apiClient } from "./api";
 
 // ════════════════════════════════════════════════════════════════
 //  chatStream — 消费 POST /api/chat 的 SSE 流式响应
@@ -35,7 +35,7 @@ function errorText(error: unknown, fallback: string): string {
 export async function streamChat(opts: StreamChatOptions): Promise<void> {
   let res: Response;
   try {
-    res = await fetch(`${AIOS_API_URL}/api/chat?token=AIOS-SUPER-SECRET-KEY`, {
+    res = await apiClient.raw("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -44,6 +44,7 @@ export async function streamChat(opts: StreamChatOptions): Promise<void> {
         systemPrompt: opts.systemPrompt,
       }),
       signal: opts.signal,
+      timeoutMs: 360000,
     });
   } catch (e) {
     if (isAbortError(e)) {

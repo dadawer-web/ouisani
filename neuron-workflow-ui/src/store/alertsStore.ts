@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import { AIOS_WS_URL } from "../config";
+import { apiClient, getAuthSession } from "../lib/api";
+import { RealtimeClient, type EventEnvelope } from "../lib/realtime";
 
 // ════════════════════════════════════════════════════════════════
 //  alertsStore —— 后端系统告警流
@@ -36,7 +38,6 @@ interface AlertsState {
 
 const MAX_ALERTS = 200;
 const HEARTBEAT_INTERVAL_MS = 30_000;
-const RECONNECT_DELAY_MS = 3_000;
 
 // ── 频道 → severity 映射 ──
 const CRITICAL = new Set(["sys.kernel.panic", "emergency_halt"]);
@@ -46,6 +47,9 @@ const WARNING = new Set([
   "sys.workflow.suspended",
   "sys.security.vulnerability_found",
 ]);
+
+let alertsClient: RealtimeClient | null = null;
+let alertsSubscription: (() => void) | null = null;
 
 function severityOf(channel: string): Severity {
   if (CRITICAL.has(channel)) return "critical";
@@ -128,75 +132,55 @@ export const useAlertsStore = create<AlertsState>((set, get) => ({
   unread: 0,
 
   connect: () => {
-    if (get().connected) return;
+    const currentState = alertsClient?.getState();
+    if (get().connected || currentState === "connecting" || currentState === "open" || currentState === "reconnecting") {
+      return;
+    }
 
-    const ws = new WebSocket(
-      `${AIOS_WS_URL}/api/system/alerts?token=AIOS-SUPER-SECRET-KEY`,
-    );
+    alertsClient?.dispose();
+    alertsClient = new RealtimeClient({
+      baseUrl: AIOS_WS_URL,
+      path: "/api/system/alerts",
+      getSession: getAuthSession,
+      beforeConnect: () => apiClient.ensureSession(),
+      heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
+      onAuthFailure: () => set({ connected: false }),
+      onError: () => set({ connected: false }),
+      onStateChange: (status) => set({ connected: status === "open" }),
+      reconnect: { initialDelayMs: 500, maxDelayMs: 15_000 },
+    });
 
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    alertsSubscription?.();
+    alertsSubscription = alertsClient.subscribe({}, (event: EventEnvelope) => {
+      const channel = event.type;
+      const payload = event.payload;
+      const obj: AlertPayload = payload && typeof payload === "object"
+        ? payload as AlertPayload
+        : { payload };
+      const { title, detail } = extract(channel, obj);
+      const entry: AlertEntry = {
+        id: event.eventId || uid(),
+        channel,
+        severity: severityOf(channel),
+        timestamp: event.timestamp,
+        title,
+        detail,
+      };
 
-    ws.onopen = () => {
-      console.log("[Alerts] WebSocket connected");
-      set({ connected: true });
-      heartbeatTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "PING" }));
-      }, HEARTBEAT_INTERVAL_MS);
-    };
+      set((state) => ({
+        alerts: [entry, ...state.alerts].slice(0, MAX_ALERTS),
+        unread: state.unread + 1,
+      }));
+    });
 
-    ws.onmessage = (event) => {
-      try {
-        const raw = JSON.parse(event.data);
-        if (raw.type === "PONG") return;
-
-        // 后端包装格式：{ channel, message }
-        const channel: string = raw.channel;
-        if (!channel) return; // 非告警消息，忽略
-
-        // message 可能是对象或字符串
-        let m = raw.message;
-        if (typeof m === "string") {
-          try { m = JSON.parse(m); } catch { /* 纯字符串，保留 */ }
-        }
-        const obj: AlertPayload = m && typeof m === "object" ? m as AlertPayload : { payload: m };
-
-        const { title, detail } = extract(channel, obj);
-        const entry: AlertEntry = {
-          id: uid(),
-          channel,
-          severity: severityOf(channel),
-          timestamp: typeof obj.timestamp === "number" ? obj.timestamp : Date.now(),
-          title,
-          detail,
-        };
-
-        set((state) => ({
-          alerts: [entry, ...state.alerts].slice(0, MAX_ALERTS),
-          unread: state.unread + 1,
-        }));
-      } catch {
-        console.warn("[Alerts] Failed to parse message:", event.data);
-      }
-    };
-
-    ws.onclose = () => {
-      console.log("[Alerts] WebSocket disconnected");
-      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-      set({ connected: false });
-      setTimeout(() => {
-        if (!get().connected) {
-          console.log("[Alerts] Reconnecting...");
-          get().connect();
-        }
-      }, RECONNECT_DELAY_MS);
-    };
-
-    ws.onerror = () => {
-      console.warn("[Alerts] WebSocket error");
-    };
+    alertsClient.connect();
   },
 
   disconnect: () => {
+    alertsSubscription?.();
+    alertsSubscription = null;
+    alertsClient?.dispose();
+    alertsClient = null;
     set({ connected: false });
   },
 

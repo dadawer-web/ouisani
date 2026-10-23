@@ -1,12 +1,18 @@
 import { useEffect, useState } from "react";
-import { AIOS_WS_URL, AIOS_API_URL } from "./config";
+import { AIOS_WS_URL } from "./config";
 import { CheckCircle2, AlertCircle, X, AlertTriangle, Code, Play, Loader2, Workflow } from "lucide-react";
+import { apiClient, getAuthSession } from "./lib/api";
+import { RealtimeClient } from "./lib/realtime";
 
 import SessionSidebar from "@/components/SessionSidebar";
 import ChatSurface from "@/components/ChatSurface";
 import ToolsOverlay, { type Surface } from "@/components/ToolsOverlay";
+import ControlTower from "@/components/ControlTower";
+import ControlCenterRoutes from "@/components/ControlCenterRoutes";
+import { isControlCenterPath } from "@/lib/controlCenterRoutes";
 import KernelStatusBar from "@/components/KernelStatusBar";
 import ThemeToggle from "@/components/ThemeToggle";
+import PermissionModeToggle from "@/components/PermissionModeToggle";
 import { useWorkflowStore } from "@/store/workflowStore";
 import { useSystemStore } from "@/store/systemStore";
 import { useTelemetryStore } from "@/store/telemetryStore";
@@ -17,7 +23,29 @@ import { useSessionStore } from "@/store/sessionStore";
 const PLACEHOLDER_HTML =
   "<html><body style='display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#FAF9F5;color:#87736D;font-family:Inter,system-ui,sans-serif'><p style='opacity:0.5'>Awaiting agent render signal…</p></body></html>";
 
+const LEGACY_SURFACES: readonly Surface[] = [
+  "missions", "runs", "workflow", "kernel", "telemetry", "memory", "wiki", "vfs", "capabilities",
+];
+
+function surfaceFromLocation(): Surface | null {
+  const value = new URLSearchParams(window.location.search).get("surface");
+  return value && LEGACY_SURFACES.includes(value as Surface) ? value as Surface : null;
+}
+
 export default function App() {
+  const [locationKey, setLocationKey] = useState(
+    () => `${window.location.pathname}${window.location.search}`,
+  );
+  const currentPath = locationKey.split("?", 1)[0] || "/";
+  const isControlTower = currentPath === "/";
+  const isControlCenter = isControlCenterPath(currentPath);
+
+  useEffect(() => {
+    const handlePopState = () => setLocationKey(`${window.location.pathname}${window.location.search}`);
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
   const toast = useWorkflowStore((s) => s.toast);
   const hideToast = useWorkflowStore((s) => s.hideToast);
   const systemAlert = useWorkflowStore((s) => s.systemAlert);
@@ -35,9 +63,12 @@ export default function App() {
   const activeTitle =
     sessions.find((s) => s.id === activeSessionId)?.title ?? "New Chat";
 
-  // overlay 工具面（null = 不显示 overlay，回到对话）
-  // The control console is the operational home; chat remains one click away.
-  const [activeTool, setActiveTool] = useState<Surface | null>("missions");
+  // 旧 Chat/Tools 兼容路由的 overlay；默认首页不挂载 ChatSurface。
+  const [activeTool, setActiveTool] = useState<Surface | null>(() => surfaceFromLocation());
+
+  useEffect(() => {
+    setActiveTool(currentPath === "/tools" ? surfaceFromLocation() : null);
+  }, [currentPath, locationKey]);
 
   const [debugCode, setDebugCode] = useState<string | null>(null);
   // ── 人机审批门：修复指令输入 + 恢复中状态 ──
@@ -51,136 +82,101 @@ export default function App() {
 
   // ── mount：拉取资产 + 激活自愈/AST 遥测流 + 恢复最近会话 ──
   useEffect(() => {
-    useWorkflowStore.getState().fetchCatalogs();
-    useTelemetryStore.getState().connect();
-    useAlertsStore.getState().connect();
-    usePermissionStore.getState().connect();
-    // 恢复最近一次会话（若无 active）
-    const { sessions: loaded, activeSessionId: cur } = useSessionStore.getState();
-    if (!cur && loaded.length > 0) setActive(loaded[0].id);
-  }, [setActive]);
+    let active = true;
+    void apiClient.ensureSession().then(() => {
+      if (!active) return;
+      if (!isControlTower) {
+        useWorkflowStore.getState().fetchCatalogs();
+        useTelemetryStore.getState().connect();
+        useAlertsStore.getState().connect();
+        usePermissionStore.getState().connect();
+        void usePermissionStore.getState().loadMode();
+      }
+      // 恢复最近一次会话（若无 active）
+      const { sessions: loaded, activeSessionId: cur } = useSessionStore.getState();
+      if (!cur && loaded.length > 0) setActive(loaded[0].id);
+    }).catch((error) => console.warn("[AIOS] Session bootstrap failed:", error));
+    return () => {
+      active = false;
+      useTelemetryStore.getState().disconnect();
+      useAlertsStore.getState().disconnect();
+      usePermissionStore.getState().disconnect();
+    };
+  }, [isControlTower, setActive]);
 
   // ── WebSocket: 监听内核自愈告警 + UI_RENDER 渲染信号（含心跳+重连） ──
   useEffect(() => {
-    let ws: WebSocket | null = null;
-    let pingTimer: ReturnType<typeof setInterval> | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let isManualClose = false;
-
-    const connect = () => {
-      ws = new WebSocket(`${AIOS_WS_URL}/api/dashboard/alerts?token=AIOS-SUPER-SECRET-KEY`);
-
-      ws.onopen = () => {
-        console.log("[AIOS] Dashboard alert WebSocket connected");
-        // 30 秒心跳
-        pingTimer = setInterval(() => {
-          if (ws?.readyState === WebSocket.OPEN) ws.send("PING");
-        }, 30000);
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          if (data.type === "HUMAN_INTERVENTION") {
-            triggerSystemAlert(data.nodeId || "unknown", data.dump || "No stacktrace available");
-          } else if (data.type === "UI_RENDER") {
-            // ── 全息视界：拦截 UI_RENDER 信号，注入 iframe ──
-            const htmlContent = data.html_content || data.payload?.html_content || "";
-            if (htmlContent) {
-              setHtmlPayload(htmlContent);
-              console.log("[AIOS] UI_RENDER received, sandbox updated");
-            }
-          }
-        } catch {
-          console.warn("[AIOS] Failed to parse alert message:", event.data);
+    if (isControlTower) return;
+    const realtime = new RealtimeClient({
+      baseUrl: AIOS_WS_URL,
+      path: "/api/dashboard/alerts",
+      getSession: getAuthSession,
+      beforeConnect: () => apiClient.ensureSession(),
+      onEvent: (event) => {
+        const data = event.payload && typeof event.payload === "object"
+          ? event.payload as Record<string, unknown>
+          : event as unknown as Record<string, unknown>;
+        const eventType = typeof data.type === "string"
+          ? data.type
+          : typeof data.eventType === "string" ? data.eventType : event.type;
+        if (eventType === "HUMAN_INTERVENTION") {
+          triggerSystemAlert(String(data.nodeId || "unknown"), String(data.dump || "No stacktrace available"));
+        } else if (eventType === "UI_RENDER") {
+          const nested = data.payload && typeof data.payload === "object"
+            ? data.payload as Record<string, unknown> : null;
+          const htmlContent = typeof data.html_content === "string"
+            ? data.html_content
+            : typeof nested?.html_content === "string" ? nested.html_content : "";
+          if (htmlContent.length > 0) setHtmlPayload(htmlContent);
         }
-      };
-
-      ws.onerror = () => {
-        console.warn("[AIOS] Dashboard alert WebSocket error");
-      };
-
-      ws.onclose = () => {
-        console.log("[AIOS] Dashboard alert WebSocket closed");
-        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
-        // 3 秒后自动重连
-        if (!isManualClose) {
-          reconnectTimer = setTimeout(connect, 3000);
-        }
-      };
-    };
-
-    connect();
-
-    return () => {
-      isManualClose = true;
-      if (pingTimer) clearInterval(pingTimer);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      ws?.close();
-    };
-  }, [triggerSystemAlert]);
+      },
+      onAuthFailure: (error) => console.warn("[AIOS] Dashboard session expired:", error.message),
+      onError: (error) => console.warn("[AIOS] Dashboard realtime error:", error),
+    });
+    realtime.connect();
+    return () => realtime.dispose();
+  }, [isControlTower, triggerSystemAlert]);
 
   // ── WebSocket: God Hand 控制通道（热补丁参数，含心跳+重连） ──
   useEffect(() => {
-    let ws: WebSocket | null = null;
-    let pingTimer: ReturnType<typeof setInterval> | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let isManualClose = false;
-
-    const connect = () => {
-      ws = new WebSocket(`${AIOS_WS_URL}/api/workflow/control?token=AIOS-SUPER-SECRET-KEY`);
-
-      ws.onopen = () => {
-        console.log("[AIOS] God Hand control WebSocket connected");
-        setControlWs(ws);
-        pingTimer = setInterval(() => {
-          if (ws?.readyState === WebSocket.OPEN) ws.send("PING");
-        }, 30000);
-      };
-
-      ws.onclose = () => {
-        console.log("[AIOS] God Hand control WebSocket closed");
-        setControlWs(null);
-        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
-        if (!isManualClose) {
-          reconnectTimer = setTimeout(connect, 3000);
-        }
-      };
-
-      ws.onerror = () => {
-        console.warn("[AIOS] God Hand control WebSocket error");
-      };
-    };
-
-    connect();
-
+    if (isControlTower) return;
+    const realtime = new RealtimeClient({
+      baseUrl: AIOS_WS_URL,
+      path: "/api/workflow/control",
+      getSession: getAuthSession,
+      beforeConnect: () => apiClient.ensureSession(),
+      onStateChange: (status) => setControlWs(status === "open" ? realtime : null),
+      onAuthFailure: () => setControlWs(null),
+      onError: (error) => console.warn("[AIOS] God Hand realtime error:", error),
+    });
+    realtime.connect();
     return () => {
-      isManualClose = true;
-      if (pingTimer) clearInterval(pingTimer);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      ws?.close();
+      realtime.dispose();
       setControlWs(null);
     };
-  }, [setControlWs]);
+  }, [isControlTower, setControlWs]);
 
   // ── 连接内核监控流 ──
   useEffect(() => {
-    useSystemStore.getState().connectKernel();
+    let active = true;
+    void apiClient.ensureSession().then(() => {
+      if (active) useSystemStore.getState().connectKernel();
+    }).catch((error) => console.warn("[AIOS] Kernel session bootstrap failed:", error));
+    return () => {
+      active = false;
+      useSystemStore.getState().disconnectKernel();
+    };
   }, []);
 
   // ── 查看现场：从 VFS 读取节点代码 ──
   const handleOpenDebugView = async () => {
     const nodeId = systemAlert.nodeId;
     try {
-      const response = await fetch(
-        `${AIOS_API_URL}/api/vfs/read?path=/factory/${nodeId}.py&token=AIOS-SUPER-SECRET-KEY`,
+      const text = await apiClient.get<string>(
+        `/api/vfs/read?path=/factory/${encodeURIComponent(nodeId)}.py`,
+        { responseType: "text" },
       );
-      if (response.ok) {
-        const text = await response.text();
-        setDebugCode(text);
-      } else {
-        setDebugCode(`// Failed to load code for node: ${nodeId}\n// HTTP ${response.status}`);
-      }
+      setDebugCode(text);
     } catch {
       setDebugCode(`// Failed to load code for node: ${nodeId}\n// Backend unreachable`);
     }
@@ -191,25 +187,13 @@ export default function App() {
     const nodeId = systemAlert.nodeId;
     setIsResuming(true);
     try {
-      const response = await fetch(
-        `${AIOS_API_URL}/api/recovery/${nodeId}/resume`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            guidance: recoveryGuidance,
-            token: "AIOS-SUPER-SECRET-KEY",
-          }),
-        },
-      );
-      if (response.ok) {
-        console.log("[AIOS] SIGCONT sent, node resuming:", nodeId);
-        dismissSystemAlert();
-        setRecoveryGuidance("");
-        setDebugCode(null);
-      } else {
-        console.error("[AIOS] Resume failed:", response.status);
-      }
+      await apiClient.post(`/api/recovery/${encodeURIComponent(nodeId)}/resume`, {
+        guidance: recoveryGuidance,
+      });
+      console.log("[AIOS] SIGCONT sent, node resuming:", nodeId);
+      dismissSystemAlert();
+      setRecoveryGuidance("");
+      setDebugCode(null);
     } catch (e) {
       console.error("[AIOS] Resume request failed:", e);
     } finally {
@@ -222,15 +206,13 @@ export default function App() {
     setIsRefreshingVfs(true);
     try {
       // 尝试从 VFS 读取 index.html（常见产物路径）
-      const response = await fetch(
-        `${AIOS_API_URL}/api/vfs/read?path=/factory/index.html&token=AIOS-SUPER-SECRET-KEY`,
+      const html = await apiClient.get<string>(
+        "/api/vfs/read?path=/factory/index.html",
+        { responseType: "text" },
       );
-      if (response.ok) {
-        const html = await response.text();
-        if (html && html.trim().length > 0) {
-          setHtmlPayload(html);
-          console.log("[AIOS] VFS refresh: index.html loaded");
-        }
+      if (html && html.trim().length > 0) {
+        setHtmlPayload(html);
+        console.log("[AIOS] VFS refresh: index.html loaded");
       }
     } catch (e) {
       console.warn("[AIOS] VFS refresh failed:", e);
@@ -253,37 +235,47 @@ export default function App() {
         </div>
         <div className="h-4 w-px bg-outline-variant/30" />
         <span className="truncate font-headline text-sm font-semibold text-outline">
-          {activeTitle}
+          {isControlTower ? "Control Tower" : isControlCenter ? "Control Center" : activeTitle}
         </span>
 
         <div className="ml-auto flex items-center gap-3">
           <KernelStatusBar />
           <div className="h-4 w-px bg-outline-variant/30" />
+          {!isControlTower && <PermissionModeToggle />}
           <ThemeToggle />
         </div>
       </header>
 
-      {/* ═══ 主体：侧栏 + 对话画布（overlay 覆盖其上） ═══ */}
+      {/* ═══ 主体：首页为只读 Control Tower；旧 Chat/Tools 保留兼容路由 ═══ */}
       <div className="relative flex flex-1 overflow-hidden">
-        <SessionSidebar onOpenTool={(s) => setActiveTool(s)} />
-
-        <main className="flex-1 overflow-hidden bg-surface">
-          <ChatSurface
-            htmlPayload={htmlPayload}
-            isRefreshingVfs={isRefreshingVfs}
-            onRefreshVfs={handleRefreshVfs}
-            onOpenTool={(s) => setActiveTool(s)}
-          />
-        </main>
-
-        {/* 工具 overlay — 全画面覆盖主区，返回键退回对话 */}
-        <ToolsOverlay
-          active={activeTool}
-          onChange={setActiveTool}
-          htmlPayload={htmlPayload}
-          isRefreshingVfs={isRefreshingVfs}
-          onRefreshVfs={handleRefreshVfs}
-        />
+        {isControlTower ? (
+          <main className="flex-1 overflow-hidden bg-surface">
+            <ControlTower />
+          </main>
+        ) : isControlCenter ? (
+          <main className="flex-1 overflow-hidden bg-surface">
+            <ControlCenterRoutes />
+          </main>
+        ) : (
+          <>
+            <SessionSidebar onOpenTool={(s) => setActiveTool(s)} />
+            <main className="flex-1 overflow-hidden bg-surface">
+              <ChatSurface
+                htmlPayload={htmlPayload}
+                isRefreshingVfs={isRefreshingVfs}
+                onRefreshVfs={handleRefreshVfs}
+                onOpenTool={(s) => setActiveTool(s)}
+              />
+            </main>
+            <ToolsOverlay
+              active={activeTool}
+              onChange={setActiveTool}
+              htmlPayload={htmlPayload}
+              isRefreshingVfs={isRefreshingVfs}
+              onRefreshVfs={handleRefreshVfs}
+            />
+          </>
+        )}
       </div>
 
       {/* ═══ 底部状态页脚 (h-8) ═══ */}

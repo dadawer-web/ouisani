@@ -17,7 +17,13 @@ export default function PermissionApprovalPopup() {
 
   if (pending.length === 0) return null;
   const ask = pending[0];
-  const hasTarget = !!ask.target;
+  const target = ask.target?.trim() ?? "";
+  const hasTarget = target.length > 0;
+  // Shell/agent actions are intentionally not eligible for standing approvals.
+  // A permanent rule for those tools would turn a one-off high-risk action into
+  // an unbounded capability grant.
+  const targetScopedExcluded = new Set(["bash", "shell", "security_scan", "agent", "handoff"]);
+  const canAlwaysAllow = hasTarget && !targetScopedExcluded.has(ask.toolName.toLowerCase());
 
   const decide = (decision: ApprovalDecision) => respond(ask.requestId, decision);
 
@@ -68,16 +74,25 @@ export default function PermissionApprovalPopup() {
 
         {/* 三按钮 */}
         <div className="grid grid-cols-1 gap-1.5">
+          {!canAlwaysAllow && (
+            <p className="px-1 text-[10px] leading-relaxed text-outline">
+              {hasTarget
+                ? `${ask.toolName} 属于高风险动作，不支持永久授权，只能本次允许。`
+                : "当前请求没有可绑定的目标，只能本次允许。"}
+            </p>
+          )}
           <button
             onClick={() => decide("ALWAYS_TARGET")}
-            disabled={!hasTarget}
+            disabled={!canAlwaysAllow}
+            aria-disabled={!canAlwaysAllow}
+            data-testid="permission-always-target"
             className={cn(
               "flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition-all",
-              hasTarget
+              canAlwaysAllow
                 ? "btn-primary-ink text-on-primary hover:opacity-90"
                 : "cursor-not-allowed bg-surface-container-high text-outline",
             )}
-            title={hasTarget ? "永久放行此 target，后续不再询问" : "该工具无 target 参数，无法永久授权"}
+            title={canAlwaysAllow ? "永久放行此 target，后续不再询问" : hasTarget ? "该高风险工具不支持永久授权" : "该工具无 target 参数，无法永久授权"}
           >
             <InfinityIcon className="h-3.5 w-3.5" />
             永久允许此目标

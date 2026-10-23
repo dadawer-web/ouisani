@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import { AIOS_API_URL } from "../config";
 import {
   type Node,
   type Edge,
@@ -7,7 +6,12 @@ import {
   type XYPosition,
   addEdge,
 } from "@xyflow/react";
-import axios from "axios";
+import { ApiError, apiClient } from "../lib/api";
+
+interface ControlChannel {
+  readonly readyState: number;
+  send(data: string): void;
+}
 
 /** 智能体节点数据 */
 export interface AgentNodeData {
@@ -89,7 +93,7 @@ interface WorkflowStore {
   toast: ToastState;
   systemAlert: SystemAlert;
   deploying: boolean;
-  controlWs: WebSocket | null;
+  controlWs: ControlChannel | null;
   agentType: string;
   enabledSkills: string[];
   setEnabledSkills: (skills: string[]) => void;
@@ -112,7 +116,7 @@ interface WorkflowStore {
   hideToast: () => void;
   triggerSystemAlert: (nodeId: string, dump: string) => void;
   dismissSystemAlert: () => void;
-  setControlWs: (ws: WebSocket | null) => void;
+  setControlWs: (ws: ControlChannel | null) => void;
   hotPatchParam: (targetNode: string, params: Record<string, number>) => void;
   onDagEvent: (event: { eventType: string; nodeId?: string; error?: string; durationMs?: number; [key: string]: unknown }) => void;
   autoCompile: (userIdea: string) => Promise<boolean>;
@@ -156,10 +160,9 @@ export const useWorkflowStore = create<WorkflowStore>((set, get) => ({
     // 幂等：已拉取过资产则跳过，避免 overlay 内 WorkflowConfigRail 的 useEffect 二次调用重置 enabledRoles
     if (get().availableRoles.length > 0) return;
     try {
-      const token = "AIOS-SUPER-SECRET-KEY";
-      const res = await axios.get(`${AIOS_API_URL}/api/registry/catalogs?token=${token}`);
-      const roles = (res.data.roles || []) as CatalogItem[];
-      const skills = (res.data.skills || []) as CatalogItem[];
+      const res = await apiClient.get<{ roles?: CatalogItem[]; skills?: CatalogItem[] }>("/api/registry/catalogs");
+      const roles = (res.roles || []) as CatalogItem[];
+      const skills = (res.skills || []) as CatalogItem[];
       console.log("[AIOS] 成功获取物理资产:", roles.length, "roles,", skills.length, "skills");
 
       // 动态默认勾选：如果有系统架构师和物理执行官，自动勾上
@@ -257,7 +260,7 @@ export const useWorkflowStore = create<WorkflowStore>((set, get) => ({
    */
   hotPatchParam: (targetNode, params) => {
     const ws = get().controlWs;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!ws || ws.readyState !== 1) {
       console.warn("[AIOS] Control WebSocket not connected. Cannot hot-patch.");
       get().showToast("控制通道未连接，无法热补丁", "error");
       return;
@@ -334,18 +337,17 @@ export const useWorkflowStore = create<WorkflowStore>((set, get) => ({
       showToast("正在请示架构师，请稍候...", "info");
 
       // 调用后端拓扑编译 API，设置较长的超时时间
-      const token = "AIOS-SUPER-SECRET-KEY";
-      const res = await axios.post(
-        `${AIOS_API_URL}/api/workflow/compile?token=${token}`,
+      const res = await apiClient.post<CompiledWorkflowManifest>(
+        "/api/workflow/compile",
         {
           prompt: idea,
           enabledSkills: get().enabledSkills,
           enabledRoles: get().enabledRoles,
         },
-        { timeout: 360000 }
+        { timeoutMs: 360000 },
       );
 
-      let rawData = res.data;
+      let rawData: unknown = res;
       // 兼容后端返回字符串包裹 ```json 的情况
       if (typeof rawData === "string") {
         const cleaned = rawData
@@ -510,16 +512,13 @@ export const useWorkflowStore = create<WorkflowStore>((set, get) => ({
       );
 
       // 发送到 AIOS 后端
-      const response = await axios.post(
-        `${AIOS_API_URL}/api/workflow/deploy`,
+      const response = await apiClient.post(
+        "/api/workflow/deploy",
         manifest,
-        {
-          timeout: 60000,
-          headers: { Authorization: "Bearer AIOS-SUPER-SECRET-KEY" },
-        }
+        { timeoutMs: 60000 },
       );
 
-      console.log("[AIOS] Deploy response:", response.data);
+      console.log("[AIOS] Deploy response:", response);
       showToast("已将工作流拓扑发送至 AIOS 内核！", "success");
       return true;
     } catch (err) {
@@ -530,7 +529,7 @@ export const useWorkflowStore = create<WorkflowStore>((set, get) => ({
         JSON.stringify(manifest, null, 2)
       );
 
-      if (axios.isAxiosError(err) && err.code === "ERR_NETWORK") {
+      if (err instanceof ApiError && err.status >= 500) {
         showToast("后端未连接，拓扑已编译（见控制台）", "error");
       } else {
         showToast("部署失败，请检查后端服务", "error");

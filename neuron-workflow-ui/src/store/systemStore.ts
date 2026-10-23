@@ -35,6 +35,12 @@ export interface SystemState {
 const MAX_LOG_ENTRIES = 50;
 const HEARTBEAT_INTERVAL_MS = 30_000; // 30 秒心跳，防止 Idle Timeout
 const RECONNECT_DELAY_MS = 3_000; // 3 秒后断线重连
+const MAX_RECONNECT_ATTEMPTS = 8;
+let kernelSocket: WebSocket | null = null;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectEnabled = true;
+let reconnectAttempts = 0;
 
 export const useSystemStore = create<SystemState>((set, get) => ({
   cpuUsage: 0,
@@ -47,17 +53,26 @@ export const useSystemStore = create<SystemState>((set, get) => ({
   connected: false,
 
   connectKernel: () => {
-    // 防止重复连接
-    if (get().connected) return;
+    // connected 只会在 onopen 后变为 true；同时检查 CONNECTING，避免 React
+    // StrictMode 重复执行 effect 时创建两条内核流连接。
+    if (kernelSocket &&
+        (kernelSocket.readyState === WebSocket.CONNECTING ||
+         kernelSocket.readyState === WebSocket.OPEN)) return;
+
+    reconnectEnabled = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
 
     const ws = new WebSocket(
-      `${AIOS_WS_URL}/api/system/stream?token=AIOS-SUPER-SECRET-KEY`
+      `${AIOS_WS_URL}/api/system/stream`
     );
-
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    kernelSocket = ws;
 
     ws.onopen = () => {
       console.log("[SystemStore] Kernel stream connected");
+      reconnectAttempts = 0;
       set({ connected: true });
 
       // ── 心跳机制：每 30 秒发送 PING，防止服务器因空闲掐断连接 ──
@@ -227,11 +242,17 @@ export const useSystemStore = create<SystemState>((set, get) => ({
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
       }
+      // 已被更新的连接替代时，不允许旧连接清空状态或安排重连。
+      if (kernelSocket !== ws) return;
+      kernelSocket = null;
       set({ connected: false });
-      // 3 秒后自动重连
-      setTimeout(() => {
-        if (!get().connected) {
-          console.log("[SystemStore] Reconnecting...");
+      // 网络断线允许有限次重连；认证关闭或连续失败不能静默无限循环。
+      if (!reconnectEnabled || reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) return;
+      reconnectAttempts += 1;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (reconnectEnabled && !get().connected) {
+          console.log(`[SystemStore] Reconnecting (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`);
           get().connectKernel();
         }
       }, RECONNECT_DELAY_MS);
@@ -244,6 +265,21 @@ export const useSystemStore = create<SystemState>((set, get) => ({
   },
 
   disconnectKernel: () => {
+    reconnectEnabled = false;
+    reconnectAttempts = 0;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const ws = kernelSocket;
+    kernelSocket = null;
+    if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+      ws.close();
+    }
     set({ connected: false });
   },
 }));

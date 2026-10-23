@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { AIOS_API_URL } from "../config";
+import { apiClient } from "../lib/api";
 
 export type WikiCategory =
   | "ALL"
@@ -36,7 +36,6 @@ export interface WikiEntry {
   updatedAt: number;
 }
 
-const TOKEN = "AIOS-SUPER-SECRET-KEY";
 const LS_KEY = "aios.wiki.agentId";
 const LS_CONTEXT_KEY = "aios.wiki.context";
 
@@ -80,15 +79,6 @@ function loadContext(): { tenantId: string; workflowId: string; teamId: string }
     /* localStorage 不可用时静默降级 */
   }
   return { tenantId: "", workflowId: "", teamId: "" };
-}
-
-async function parseError(resp: Response): Promise<string> {
-  try {
-    const body = await resp.json();
-    return body.error || `HTTP ${resp.status}`;
-  } catch {
-    return `HTTP ${resp.status}`;
-  }
 }
 
 export const useWikiStore = create<WikiState>((set, get) => ({
@@ -139,7 +129,6 @@ export const useWikiStore = create<WikiState>((set, get) => ({
     try {
       const params = new URLSearchParams({
         agentId,
-        token: TOKEN,
         includeLegacy: "true",
       });
       if (tenantId.trim()) params.set("tenantId", tenantId.trim());
@@ -148,12 +137,7 @@ export const useWikiStore = create<WikiState>((set, get) => ({
       if (category !== "ALL") params.set("category", category);
       if (search.trim()) params.set("q", search.trim());
       if (onlyConfirmed) params.set("confirmed", "true");
-      const resp = await fetch(`${AIOS_API_URL}/api/wiki?${params.toString()}`);
-      if (!resp.ok) {
-        set({ loading: false, entries: [], error: await parseError(resp), lastUpdated: Date.now() });
-        return;
-      }
-      const data = (await resp.json()) as { entries?: WikiEntry[] };
+      const data = await apiClient.get<{ entries?: WikiEntry[] }>(`/api/wiki?${params.toString()}`);
       set({
         entries: data.entries || [],
         loading: false,
@@ -180,20 +164,10 @@ export const useWikiStore = create<WikiState>((set, get) => ({
       ),
     });
     try {
-      const params = new URLSearchParams({ agentId, token: TOKEN });
-      const resp = await fetch(
-        `${AIOS_API_URL}/api/wiki/${encodeURIComponent(wikiId)}/confirm?${params.toString()}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ confirmed }),
-        },
+      const updated = await apiClient.post<WikiEntry>(
+        `/api/wiki/${encodeURIComponent(wikiId)}/confirm?agentId=${encodeURIComponent(agentId)}`,
+        { confirmed },
       );
-      if (!resp.ok) {
-        set({ entries: previous, pendingId: null, error: await parseError(resp) });
-        return;
-      }
-      const updated = (await resp.json()) as WikiEntry;
       set({
         entries: get().entries.map((entry) =>
           entry.wikiId === wikiId ? updated : entry,

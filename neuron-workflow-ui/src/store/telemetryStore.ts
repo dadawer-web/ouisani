@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import { AIOS_WS_URL } from "../config";
+import { apiClient, getAuthSession } from "../lib/api";
+import { RealtimeClient } from "../lib/realtime";
 
 // ════════════════════════════════════════════════════════════════
 //  类型定义 — 可观测性事件数据结构
@@ -54,8 +56,6 @@ export interface LogEntry {
 
 const MAX_LOG_ENTRIES = 100;
 const MAX_SHUTTLES = 20;
-const HEARTBEAT_INTERVAL_MS = 30_000;
-const RECONNECT_DELAY_MS = 3_000;
 const BUBBLE_DURATION_MS = 2_000;
 
 interface TelemetryState {
@@ -70,6 +70,11 @@ interface TelemetryState {
 /** 生成唯一 ID */
 let _idCounter = 0;
 const uid = () => `tlm_${++_idCounter}_${Date.now().toString(36)}`;
+let realtime: RealtimeClient | null = null;
+const textValue = (value: unknown, fallback: string): string =>
+  value == null ? fallback : typeof value === "string" ? value : String(value);
+const numberValue = (value: unknown, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) ? value : fallback;
 
 /** 确保节点存在，不存在则自动创建 */
 function ensureAgent(
@@ -98,56 +103,37 @@ function ensureAgent(
   return next;
 }
 
-export const useTelemetryStore = create<TelemetryState>((set, get) => ({
+export const useTelemetryStore = create<TelemetryState>((set) => ({
   agents: new Map(),
   shuttles: [],
   logs: [],
   connected: false,
 
   connect: () => {
-    if (get().connected) return;
+    if (realtime && !["closed", "auth-failed"].includes(realtime.getState())) return;
 
-    const ws = new WebSocket(
-      `${AIOS_WS_URL}/api/dashboard/alerts?token=AIOS-SUPER-SECRET-KEY`
-    );
-
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-
-    ws.onopen = () => {
-      console.log("[TelemetryRadar] WebSocket connected");
-      set({ connected: true });
-
-      heartbeatTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "PING" }));
-        }
-      }, HEARTBEAT_INTERVAL_MS);
-    };
-
-    ws.onmessage = (event) => {
+    const channel = new RealtimeClient({
+      baseUrl: AIOS_WS_URL,
+      path: "/api/dashboard/alerts",
+      getSession: getAuthSession,
+      beforeConnect: () => apiClient.ensureSession(),
+      onStateChange: (status) => set({ connected: status === "open" }),
+      onAuthFailure: () => set({ connected: false }),
+      onEvent: (event) => {
       try {
-        const raw = JSON.parse(event.data);
-
-        // 智能解包：兼容 EventBus 的 { channel, message } 包装格式
-        let data = raw;
-        if (raw.channel && !raw.type) {
-          try {
-            data =
-              typeof raw.message === "string"
-                ? JSON.parse(raw.message)
-                : raw.message || raw;
-          } catch {
-            data = { payload: raw.message };
-          }
-        }
-
-        const eventType = data.eventType || data.type;
+        // RealtimeClient 已完成 EventEnvelope/旧 EventBus wrapper 解包。
+        const data = event.payload && typeof event.payload === "object"
+          ? event.payload as Record<string, unknown>
+          : event as unknown as Record<string, unknown>;
+        const eventType = typeof data.eventType === "string"
+          ? data.eventType
+          : typeof data.type === "string" ? data.type : event.type;
 
         // ── 邮件飞梭事件 ──
         if (eventType === "MAIL_DELIVERED") {
-          const senderId = data.sender || "unknown";
-          const receiverId = data.receiver || "unknown";
-          const mailType = data.mailType || "TASK";
+          const senderId = textValue(data.sender, "unknown");
+          const receiverId = textValue(data.receiver, "unknown");
+          const mailType = textValue(data.mailType, "TASK");
 
           set((state) => {
             let agents = new Map(state.agents);
@@ -172,9 +158,9 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 
         // ── 自愈重试事件 ──
         else if (eventType === "SELF_HEALING_TRIGGERED") {
-          const agentId = data.agentId || "unknown";
-          const attempt = data.attempt || 1;
-          const error = data.error || "Unknown error";
+          const agentId = textValue(data.agentId, "unknown");
+          const attempt = numberValue(data.attempt, 1);
+          const error = textValue(data.error, "Unknown error");
 
           set((state) => {
             let agents = new Map(state.agents);
@@ -225,7 +211,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           const logEntry: LogEntry = {
             id: uid(),
             timestamp: Date.now(),
-            text: `[AST] ${data.detail || data.message || eventType}`,
+            text: `[AST] ${textValue(data.detail ?? data.message, eventType)}`,
             typing: true,
           };
           set((state) => ({
@@ -235,39 +221,26 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 
         // ── HUMAN_INTERVENTION 告警 (已有逻辑兼容) ──
         else if (eventType === "HUMAN_INTERVENTION") {
-          const nodeId = data.nodeId || "unknown";
+          const nodeId = textValue(data.nodeId, "unknown");
           set((state) => {
             let agents = new Map(state.agents);
             agents = ensureAgent(agents, nodeId, { status: "FAILED" });
             return { agents };
           });
         }
-      } catch {
-        console.warn("[TelemetryRadar] Failed to parse message:", event.data);
+      } catch (error) {
+        console.warn("[TelemetryRadar] Failed to process event:", error);
       }
-    };
-
-    ws.onclose = () => {
-      console.log("[TelemetryRadar] WebSocket disconnected");
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
-      }
-      set({ connected: false });
-      setTimeout(() => {
-        if (!get().connected) {
-          console.log("[TelemetryRadar] Reconnecting...");
-          get().connect();
-        }
-      }, RECONNECT_DELAY_MS);
-    };
-
-    ws.onerror = () => {
-      console.warn("[TelemetryRadar] WebSocket error");
-    };
+      },
+      onError: (error) => console.warn("[TelemetryRadar] realtime error", error),
+    });
+    realtime = channel;
+    channel.connect();
   },
 
   disconnect: () => {
+    realtime?.dispose();
+    realtime = null;
     set({ connected: false });
   },
 }));

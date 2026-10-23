@@ -14,8 +14,8 @@ import {
   Workflow,
   XCircle,
 } from "lucide-react";
-import { AIOS_API_URL } from "@/config";
 import { cn } from "@/lib/utils";
+import { apiClient } from "@/lib/api";
 
 type RunStatus = "QUEUED" | "RUNNING" | "PAUSED" | "CANCEL_REQUESTED" | "SUCCEEDED" | "FAILED" | "CANCELLED";
 
@@ -83,8 +83,6 @@ interface ContinuationPlan {
   requiresApproval: ContinuationStep[];
 }
 
-const TOKEN = "AIOS-SUPER-SECRET-KEY";
-
 const statusMeta: Record<RunStatus, { label: string; className: string }> = {
   QUEUED: { label: "Queued", className: "text-outline" },
   RUNNING: { label: "Running", className: "text-secondary" },
@@ -137,9 +135,7 @@ export default function RunConsole() {
 
   const fetchRuns = useCallback(async () => {
     try {
-      const response = await fetch(`${AIOS_API_URL}/api/runs?token=${TOKEN}`);
-      if (!response.ok) throw new Error(`Run API HTTP ${response.status}`);
-      const data = (await response.json()) as RunSnapshot[];
+      const data = await apiClient.get<RunSnapshot[]>("/api/runs");
       setRuns(Array.isArray(data) ? data : []);
       setSelectedId((current) => current && data.some((run) => run.runId === current) ? current : data[0]?.runId ?? null);
       setError(null);
@@ -152,9 +148,7 @@ export default function RunConsole() {
 
   const fetchTimeline = useCallback(async (runId: string) => {
     try {
-      const response = await fetch(`${AIOS_API_URL}/api/runs/${encodeURIComponent(runId)}/timeline?token=${TOKEN}`);
-      if (!response.ok) return;
-      const data = (await response.json()) as TimelineEntry[];
+      const data = await apiClient.get<TimelineEntry[]>(`/api/runs/${encodeURIComponent(runId)}/timeline`);
       setTimeline(Array.isArray(data) ? data : []);
     } catch {
       // Timeline is additive; keep the run snapshot usable when it is unavailable.
@@ -163,9 +157,7 @@ export default function RunConsole() {
 
   const fetchContinuation = useCallback(async (runId: string) => {
     try {
-      const response = await fetch(`${AIOS_API_URL}/api/runs/${encodeURIComponent(runId)}/continuation?token=${TOKEN}`);
-      if (!response.ok) { setContinuation(null); return; }
-      const data = (await response.json()) as ContinuationPlan;
+      const data = await apiClient.get<ContinuationPlan>(`/api/runs/${encodeURIComponent(runId)}/continuation`);
       setContinuation(data);
     } catch { setContinuation(null); }
   }, []);
@@ -190,12 +182,10 @@ export default function RunConsole() {
     if (!selected) return;
     setBusyAction(action);
     try {
-      const response = await fetch(`${AIOS_API_URL}/api/runs/${encodeURIComponent(selected.runId)}/control`, {
+      await apiClient.request<void>(`/api/runs/${encodeURIComponent(selected.runId)}/control`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
         body: JSON.stringify({ action }),
       });
-      if (!response.ok) throw new Error(`Control request rejected (${response.status})`);
       await fetchRuns();
       await fetchTimeline(selected.runId);
     } catch (e) {
@@ -220,13 +210,10 @@ export default function RunConsole() {
     if (!selected || !continueInstruction.trim()) return;
     setContinuing(true);
     try {
-      const response = await fetch(`${AIOS_API_URL}/api/runs/${encodeURIComponent(selected.runId)}/continue`, {
+      const data = await apiClient.request<{ plan: ContinuationPlan }>(`/api/runs/${encodeURIComponent(selected.runId)}/continue`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
         body: JSON.stringify({ instruction: continueInstruction.trim() }),
       });
-      if (!response.ok) throw new Error(`Continuation request rejected (${response.status})`);
-      const data = (await response.json()) as { plan: ContinuationPlan };
       setContinuation(data.plan);
       setContinueInstruction("");
       await fetchRuns();

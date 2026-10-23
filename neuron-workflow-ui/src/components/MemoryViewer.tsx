@@ -17,9 +17,7 @@ import {
   type MemoryLayer,
   type MemoryFilter,
 } from "@/store/memoryStore";
-import { AIOS_API_URL } from "../config";
-
-const AIOS_TOKEN = "AIOS-SUPER-SECRET-KEY";
+import { apiClient } from "../lib/api";
 
 interface RetrievalTraceView {
   query?: string;
@@ -59,18 +57,19 @@ interface RetrievalTraceView {
 /**
  * 记忆查看器面板 — P3「看得见改得了」前端入口。
  *
- * 接入后端 `/api/memory/{agentId}[/{key}]` 三个端点（GET/PATCH/DELETE）。
- * - 列出指定 agent 的全部当前记忆
- * - 行内编辑 confidence（slider，松手 PATCH）
- * - 行内切换 domain（USER/AGENT 按钮，PATCH）
- * - 行内删除（带 confirm，DELETE）
+ * 优先接入 canonical `/api/v1/organizations/{organizationId}/memories`
+ * 查询；旧 `/api/memory/{agentId}` 仅保留为后端未提供 canonical 路由时的
+ * 兼容读取。
+ * - 列出指定 organization 的 chat 类别 Memory 元数据
+ * - canonical 记录显示版本、来源、作用域、生命周期和索引状态
+ * - 旧 projection 仍支持既有行内编辑/删除，canonical 记录不走旧写接口
  * - 按 domain 过滤 + timestamp 倒序
  * - 503 兜底：后端未注入 primary store 时显示配置提示
  *
  * 视觉语言对齐 cc-haha「Technical Atelier」：暖纸卡片 + 古铜/苔绿 domain 胶囊。
  *
- * OS 类比：相当于 Linux 的 `/proc/<pid>/maps` 浏览器 —— 用户态可查看并修改
- * 内核 VersionedMemoryStore 的运行时状态。
+ * OS 类比：相当于 Linux 的 `/proc/<pid>/maps` 浏览器 —— 用户态可查看
+ * 受治理的持久 Memory 元数据，而不是把旧进程内索引当作事实源。
  */
 export default function MemoryViewer() {
   const {
@@ -80,8 +79,17 @@ export default function MemoryViewer() {
     loading,
     error,
     lastUpdated,
+    provider,
+    persistent,
+    totalRecordCount,
+    lastWriteAt,
+    lastWriteStatus,
+    lastWriteError,
+    storageLocation,
     pendingKey,
     setAgentId,
+    organizationId,
+    setOrganizationId,
     setFilter,
     fetchMemories,
     updateConfidence,
@@ -91,6 +99,7 @@ export default function MemoryViewer() {
   } = useMemoryStore();
 
   const [inputId, setInputId] = useState(agentId);
+  const [inputOrganizationId, setInputOrganizationId] = useState(organizationId);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [traceQuery, setTraceQuery] = useState("");
   const [trace, setTrace] = useState<RetrievalTraceView | null>(null);
@@ -107,8 +116,10 @@ export default function MemoryViewer() {
 
   const handleLoad = () => {
     const trimmed = inputId.trim();
-    if (!trimmed) return;
+    const organization = inputOrganizationId.trim();
+    if (!trimmed || !organization) return;
     setAgentId(trimmed);
+    setOrganizationId(organization);
     fetchMemories();
   };
 
@@ -124,23 +135,10 @@ export default function MemoryViewer() {
     setTraceError(null);
     try {
       const params = new URLSearchParams({ query, onInsufficient: "OBSERVE" });
-      params.set("token", AIOS_TOKEN);
-      const response = await fetch(
-        `${AIOS_API_URL}/api/memory/graph/${encodeURIComponent(scope)}/retrieve?${params.toString()}`
+      const trace = await apiClient.get<RetrievalTraceView>(
+        `/api/memory/graph/${encodeURIComponent(scope)}/retrieve?${params.toString()}`,
       );
-      if (!response.ok) {
-        let message = `HTTP ${response.status}`;
-        try {
-          const body = await response.json();
-          message = body.error || message;
-        } catch {
-          // Keep the HTTP fallback.
-        }
-        setTraceError(message);
-        setTrace(null);
-        return;
-      }
-      setTrace((await response.json()) as RetrievalTraceView);
+      setTrace(trace);
     } catch (error) {
       setTraceError(error instanceof Error ? error.message : "network error");
       setTrace(null);
@@ -160,8 +158,19 @@ export default function MemoryViewer() {
 
   return (
     <div className="flex h-full flex-col gap-2 p-3">
-      {/* ═══ 顶栏：agentId 输入 + Load + Refresh + lastUpdated ═══ */}
+      {/* ═══ 顶栏：organization/principal 输入 + Load + Refresh + lastUpdated ═══ */}
       <div className="flex flex-shrink-0 items-center gap-2">
+        <div className="flex w-40 flex-shrink-0 items-center gap-2 rounded-lg bg-surface-container-low px-3 py-1.5 ghost-border">
+          <span className="text-[9px] font-bold uppercase tracking-wider text-outline">org</span>
+          <input
+            type="text"
+            value={inputOrganizationId}
+            onChange={(e) => setInputOrganizationId(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="organizationId"
+            className="min-w-0 flex-1 bg-transparent text-xs text-on-surface placeholder:text-outline/50 focus:outline-none"
+          />
+        </div>
         <div className="flex flex-1 items-center gap-2 rounded-lg bg-surface-container-low px-3 py-1.5 ghost-border">
           <Brain className="h-3.5 w-3.5 text-primary" />
           <input
@@ -169,13 +178,13 @@ export default function MemoryViewer() {
             value={inputId}
             onChange={(e) => setInputId(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="agentId (e.g. agent_1)"
+            placeholder="principal / agentId"
             className="flex-1 bg-transparent text-xs text-on-surface placeholder:text-outline/50 focus:outline-none"
           />
         </div>
         <button
           onClick={handleLoad}
-          disabled={loading || !inputId.trim()}
+          disabled={loading || !inputId.trim() || !inputOrganizationId.trim()}
           className="btn-primary-ink flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-on-primary transition-opacity hover:opacity-90 disabled:opacity-40"
         >
           {loading ? (
@@ -187,8 +196,8 @@ export default function MemoryViewer() {
         </button>
         <button
           onClick={() => fetchMemories()}
-          disabled={loading || !agentId.trim()}
-          title="刷新当前 agentId 的记忆列表"
+          disabled={loading || !agentId.trim() || !organizationId.trim()}
+          title="刷新当前组织的 chat 记忆列表"
           className="flex items-center gap-1.5 rounded-lg bg-surface-container-high px-2 py-1.5 text-[10px] font-bold uppercase tracking-wider text-outline transition-colors hover:bg-surface-container-highest hover:text-primary disabled:opacity-40"
         >
           <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
@@ -231,6 +240,35 @@ export default function MemoryViewer() {
         </span>
       </div>
 
+      <div className="flex flex-shrink-0 flex-wrap items-center gap-2 rounded-lg bg-surface-container-low px-2.5 py-1.5 text-[9px] text-outline ghost-border">
+        <span className="font-bold uppercase tracking-wider text-on-surface">
+          {provider || "Provider pending"}
+        </span>
+        <span className={persistent ? "text-tertiary" : "text-error"}>
+          {persistent ? "Persistent" : "Volatile"}
+        </span>
+        <span>当前 Agent {memories.length} 条</span>
+        <span>全部 {totalRecordCount} 条</span>
+        <span>
+          最近写入 {lastWriteAt ? formatTs(lastWriteAt) : "暂无"}
+        </span>
+        <span
+          className={lastWriteStatus === "FAILED" ? "text-error" : "text-tertiary"}
+          title={lastWriteError || undefined}
+        >
+          {lastWriteStatus === "SUCCESS"
+            ? "写入成功"
+            : lastWriteStatus === "FAILED"
+              ? "写入失败"
+              : "尚未写入"}
+        </span>
+        {storageLocation && (
+          <span className="min-w-0 truncate font-mono" title={storageLocation}>
+            {storageLocation}
+          </span>
+        )}
+      </div>
+
       <div className="flex flex-shrink-0 flex-col gap-2 rounded-lg bg-surface-container-low p-2 ghost-border">
         <div className="flex items-center gap-2">
           <Search className="h-3.5 w-3.5 text-primary" />
@@ -257,21 +295,17 @@ export default function MemoryViewer() {
 
       {/* ═══ 内容区 ═══ */}
       <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto">
-        {/* 503 特殊提示 —— primary-fixed 配置提示卡 */}
+        {/* 503 特殊提示 —— canonical service 配置提示卡 */}
         {error === ERR_PRIMARY_STORE_NOT_CONFIGURED && (
           <div className="flex flex-col items-center gap-3 rounded-xl bg-primary-fixed/30 p-6 text-center ghost-border">
             <ServerCrash className="h-8 w-8 text-primary" />
             <div className="font-headline text-xs font-bold text-primary">
-              Primary Memory Store Not Configured
+              Canonical Memory Service Not Available
             </div>
             <div className="text-[10px] leading-relaxed text-on-surface-variant">
-              后端 <code className="font-mono text-primary">VersionedMemoryStore</code> 未注入。
+              后端 canonical Memory metadata service 当前不可用。
               <br />
-              请确认启动时已调用
-              <br />
-              <code className="mt-1 inline-block rounded bg-surface-container-lowest px-1.5 py-0.5 font-mono text-on-surface">
-                AiosAppManager.configure(scheduler)
-              </code>
+              该状态不会回退为未授权的全局 Memory 读取。
             </div>
           </div>
         )}
@@ -402,6 +436,12 @@ interface MemoryCardProps {
     domain: MemoryDomain;
     layer: MemoryLayer;
     version: number;
+    memoryId?: string;
+    scope?: string;
+    status?: string;
+    contentRef?: string;
+    sourceRefs?: string[];
+    indexState?: string;
   };
   pending: boolean;
   confirmDelete: boolean;
@@ -433,6 +473,8 @@ function MemoryCard({
   }, [record.confidence]);
 
   const isUser = record.domain === "USER";
+  const isGoverned = Boolean(record.memoryId);
+  const governedStatus = record.status || "UNKNOWN";
   const truncated = record.content.length > 200 && !expanded
     ? record.content.slice(0, 200) + "..."
     : record.content;
@@ -463,40 +505,66 @@ function MemoryCard({
                 src: {record.source}
               </span>
             )}
+            {record.contentRef && (
+              <span className="max-w-[35%] truncate rounded bg-surface-container-high px-1.5 py-0.5 font-mono" title={record.contentRef}>
+                ref: {record.contentRef}
+              </span>
+            )}
             <span className="font-mono">{formatTs(record.timestamp)}</span>
             <span className="font-mono text-outline/70">v{record.version}</span>
-            <span className="rounded bg-primary-fixed/30 px-1.5 py-0.5 font-mono text-primary">
-              <select
-                value={record.layer}
-                disabled={pending}
-                onChange={(event) => onLayerChange(event.target.value as MemoryLayer)}
-                className="bg-transparent font-mono text-[9px] text-primary outline-none"
-                title="调整记忆生命周期层"
-              >
-                {(["L0", "L1", "L2", "L3"] as MemoryLayer[]).map((layer) => (
-                  <option key={layer} value={layer}>{layer}</option>
-                ))}
-              </select>
-            </span>
+            {isGoverned ? (
+              <span className="rounded bg-primary-fixed/30 px-1.5 py-0.5 font-mono text-primary">
+                {record.scope || "UNKNOWN_SCOPE"}
+              </span>
+            ) : (
+              <span className="rounded bg-primary-fixed/30 px-1.5 py-0.5 font-mono text-primary">
+                <select
+                  value={record.layer}
+                  disabled={pending}
+                  onChange={(event) => onLayerChange(event.target.value as MemoryLayer)}
+                  className="bg-transparent font-mono text-[9px] text-primary outline-none"
+                  title="调整记忆生命周期层"
+                >
+                  {(["L0", "L1", "L2", "L3"] as MemoryLayer[]).map((layer) => (
+                    <option key={layer} value={layer}>{layer}</option>
+                  ))}
+                </select>
+              </span>
+            )}
           </div>
         </div>
 
         {/* Domain 胶囊 —— USER 用 primary-fixed，AGENT 用 tertiary-container */}
-        <button
-          onClick={onDomainToggle}
-          disabled={pending}
-          title={`切换 domain (当前 ${record.domain})`}
-          className={`pill flex-shrink-0 transition-opacity disabled:opacity-50 ${
-            isUser
-              ? "bg-primary-fixed/60 text-primary"
-              : "bg-tertiary-container/50 text-on-tertiary-container"
-          }`}
-        >
-          {record.domain}
-        </button>
+        {isGoverned ? (
+          <span
+            className={`pill flex-shrink-0 ${
+              governedStatus === "CONFLICTED" || governedStatus === "TOMBSTONE_INDEX_PENDING"
+                ? "bg-error-container/50 text-error"
+                : governedStatus === "CANDIDATE"
+                  ? "bg-primary-fixed/60 text-primary"
+                  : "bg-tertiary-container/50 text-on-tertiary-container"
+            }`}
+            title={record.indexState ? `index: ${record.indexState}` : undefined}
+          >
+            {governedStatus}
+          </span>
+        ) : (
+          <button
+            onClick={onDomainToggle}
+            disabled={pending}
+            title={`切换 domain (当前 ${record.domain})`}
+            className={`pill flex-shrink-0 transition-opacity disabled:opacity-50 ${
+              isUser
+                ? "bg-primary-fixed/60 text-primary"
+                : "bg-tertiary-container/50 text-on-tertiary-container"
+            }`}
+          >
+            {record.domain}
+          </button>
+        )}
 
         {/* 删除按钮 / 确认框 */}
-        {!confirmDelete ? (
+        {!isGoverned && !confirmDelete ? (
           <button
             onClick={onDeleteClick}
             disabled={pending}
@@ -505,7 +573,7 @@ function MemoryCard({
           >
             <Trash2 className="h-3 w-3" />
           </button>
-        ) : (
+        ) : !isGoverned ? (
           <div className="flex flex-shrink-0 items-center gap-1">
             <button
               onClick={onDeleteConfirm}
@@ -520,6 +588,10 @@ function MemoryCard({
               No
             </button>
           </div>
+        ) : (
+          <span className="text-[9px] text-outline" title="canonical memory must be changed through a governed command">
+            governed
+          </span>
         )}
       </div>
 
@@ -553,6 +625,13 @@ function MemoryCard({
       )}
 
       {/* ── Confidence slider —— 古铜主题色，CSS 变量自适应明暗 ── */}
+      {isGoverned ? (
+        <div className="mt-2 flex items-center gap-2 text-[9px] text-outline">
+          <span className="font-bold uppercase tracking-wider">confidence</span>
+          <span className="font-mono text-on-surface">{record.confidence.toFixed(2)}</span>
+          <span>{record.indexState ? `index ${record.indexState}` : "index state unavailable"}</span>
+        </div>
+      ) : (
       <div className="mt-2 flex items-center gap-2">
         <span className="text-[9px] font-bold uppercase tracking-wider text-outline">
           conf
@@ -589,6 +668,7 @@ function MemoryCard({
           {draftConfidence.toFixed(2)}
         </span>
       </div>
+      )}
     </div>
   );
 }

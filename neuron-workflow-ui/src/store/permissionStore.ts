@@ -1,5 +1,7 @@
 import { create } from "zustand";
-import { AIOS_API_URL, AIOS_WS_URL } from "../config";
+import { AIOS_WS_URL } from "../config";
+import { apiClient, getAuthSession } from "../lib/api";
+import { RealtimeClient } from "../lib/realtime";
 
 // ════════════════════════════════════════════════════════════════
 //  permissionStore —— 工具权限审批流（Standing Scoped Approvals）
@@ -30,45 +32,49 @@ export interface PermissionAsk {
 interface PermissionState {
   pending: PermissionAsk[];
   connected: boolean;
+  bypassEnabled: boolean;
+  modeLoading: boolean;
   connect: () => void;
   disconnect: () => void;
   respond: (requestId: string, decision: ApprovalDecision) => void;
+  loadMode: () => Promise<void>;
+  setBypassEnabled: (enabled: boolean) => Promise<boolean>;
 }
 
-const HEARTBEAT_INTERVAL_MS = 30_000;
-const RECONNECT_DELAY_MS = 3_000;
-
-// 单例 WS 引用（zustand store 外持有，便于 respond 时发送）
-let _ws: WebSocket | null = null;
+// 单例受控 realtime channel（zustand store 外持有，便于 respond 时发送）
+let _realtime: RealtimeClient | null = null;
+// Prevent a StrictMode/remount race from opening multiple approval sockets and
+// prevent a late duplicate broadcast from re-adding an already resolved ask.
+const resolvedRequestIds = new Map<string, number>();
+const RESOLVED_REQUEST_TTL_MS = 2 * 60_000;
 
 export const usePermissionStore = create<PermissionState>((set, get) => ({
   pending: [],
   connected: false,
+  bypassEnabled: false,
+  modeLoading: false,
 
   connect: () => {
-    if (get().connected) return;
+    if (_realtime && !["closed", "auth-failed"].includes(_realtime.getState())) return;
 
-    const ws = new WebSocket(
-      `${AIOS_WS_URL}/api/permission/stream?token=AIOS-SUPER-SECRET-KEY`,
-    );
-    _ws = ws;
-
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-
-    ws.onopen = () => {
-      console.log("[Permission] WebSocket connected");
-      set({ connected: true });
-      heartbeatTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "PING" }));
-      }, HEARTBEAT_INTERVAL_MS);
-    };
-
-    ws.onmessage = (event) => {
-      try {
-        const raw = JSON.parse(event.data);
-        if (raw.type === "PONG") return;
+    const realtime = new RealtimeClient({
+      baseUrl: AIOS_WS_URL,
+      path: "/api/permission/stream",
+      getSession: getAuthSession,
+      beforeConnect: () => apiClient.ensureSession(),
+      onStateChange: (status) => set({ connected: status === "open" }),
+      onAuthFailure: () => set({ connected: false }),
+      onEvent: (event) => {
+        const raw = (event.payload && typeof event.payload === "object")
+          ? event.payload as Record<string, unknown>
+          : event as unknown as Record<string, unknown>;
         // 后端直接转发 ToolPermissionChannel 的 payload（非 {channel,message} 包装）
         if (!raw.requestId) return;
+        const now = Date.now();
+        for (const [id, expiresAt] of resolvedRequestIds) {
+          if (expiresAt <= now) resolvedRequestIds.delete(id);
+        }
+        if (resolvedRequestIds.has(String(raw.requestId))) return;
         const ask: PermissionAsk = {
           requestId: String(raw.requestId),
           agentId: String(raw.agentId ?? ""),
@@ -86,50 +92,74 @@ export const usePermissionStore = create<PermissionState>((set, get) => ({
             ? state.pending
             : [...state.pending, ask],
         }));
-      } catch {
-        console.warn("[Permission] Failed to parse message:", event.data);
-      }
-    };
-
-    ws.onclose = () => {
-      console.log("[Permission] WebSocket disconnected");
-      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-      _ws = null;
-      set({ connected: false });
-      setTimeout(() => {
-        if (!get().connected) {
-          console.log("[Permission] Reconnecting...");
-          get().connect();
-        }
-      }, RECONNECT_DELAY_MS);
-    };
-
-    ws.onerror = () => {
-      console.warn("[Permission] WebSocket error");
-    };
+      },
+      onError: (error) => console.warn("[Permission] realtime error", error),
+    });
+    _realtime = realtime;
+    realtime.connect();
   },
 
   disconnect: () => {
-    if (_ws) { _ws.close(); _ws = null; }
+    _realtime?.dispose();
+    _realtime = null;
+    resolvedRequestIds.clear();
     set({ connected: false, pending: [] });
   },
 
+  loadMode: async () => {
+    set({ modeLoading: true });
+    try {
+      const body = await apiClient.get<{ bypass?: boolean }>("/api/permission/mode");
+      set({ bypassEnabled: body.bypass === true });
+    } catch {
+      // 后端未启动时保持安全的默认视觉状态；连接恢复后由 App 重新加载。
+      set({ bypassEnabled: false });
+    } finally {
+      set({ modeLoading: false });
+    }
+  },
+
+  setBypassEnabled: async (enabled) => {
+    set({ modeLoading: true });
+    try {
+      const body = await apiClient.request<{ bypass?: boolean }>("/api/permission/mode", {
+        method: enabled ? "POST" : "DELETE",
+        ...(enabled ? { body: JSON.stringify({ enabled: true }) } : {}),
+      });
+      const next = body.bypass === true;
+      set({ bypassEnabled: next });
+      return next === enabled;
+    } catch {
+      return false;
+    } finally {
+      set({ modeLoading: false });
+    }
+  },
+
   respond: (requestId, decision) => {
-    if (_ws && _ws.readyState === WebSocket.OPEN) {
-      const ask = get().pending.find((p) => p.requestId === requestId);
-      _ws.send(JSON.stringify({
+    const ask = get().pending.find((p) => p.requestId === requestId);
+    if (!ask || resolvedRequestIds.has(requestId)) return;
+    if (!_realtime || _realtime.getState() !== "open") {
+      console.warn("[Permission] approval response delayed: WebSocket is not connected");
+      return;
+    }
+    try {
+      _realtime.send(JSON.stringify({
         type: "permission_response",
         requestId,
         decision,
-        actionDigest: ask?.actionDigest ?? undefined,
+        actionDigest: ask.actionDigest ?? undefined,
       }));
+      resolvedRequestIds.set(requestId, Date.now() + RESOLVED_REQUEST_TTL_MS);
+    } catch {
+      console.warn("[Permission] failed to send approval response");
+      return;
     }
     // Keep the Mission read-model in sync with the popup's optimistic decision.
     // This is intentionally best-effort: the permission WebSocket remains the
     // source of truth for waking the blocked agent loop.
-    void fetch(`${AIOS_API_URL}/api/missions/approvals/${encodeURIComponent(requestId)}/resolve?token=AIOS-SUPER-SECRET-KEY`, {
+    void apiClient.request<void>(`/api/missions/approvals/${encodeURIComponent(requestId)}/resolve`, {
       method: "POST",
-      headers: { Authorization: "Bearer AIOS-SUPER-SECRET-KEY" },
     }).catch(() => undefined);
     // 乐观移除：后端收到后唤醒阻塞的 agent loop；无需等 ack
     set((state) => ({ pending: state.pending.filter((p) => p.requestId !== requestId) }));
