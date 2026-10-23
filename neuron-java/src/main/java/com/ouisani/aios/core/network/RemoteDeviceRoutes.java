@@ -37,9 +37,8 @@ final class RemoteDeviceRoutes {
         app.ws("/ws/remote/{deviceId}", ws -> {
             ws.onConnect(ctx -> {
                 // Auth check
-                String token = ctx.queryParam("token");
-                if (!AuthManager.instance().verifyToken(token)) {
-                    log.warn("[API Gateway] WebSocket /ws/remote 被拒绝: 无效 Token");
+                if (!AuthManager.instance().verifyWebSocket(ctx)) {
+                    log.warn("[API Gateway] WebSocket /ws/remote 被拒绝: 会话无效");
                     ctx.session.close();
                     return;
                 }

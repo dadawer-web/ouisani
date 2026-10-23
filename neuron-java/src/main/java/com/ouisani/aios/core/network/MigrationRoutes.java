@@ -43,8 +43,7 @@ final class MigrationRoutes {
         // ── Migration WebSocket: 双向流式迁移通道 ──
         app.ws("/ws/migration", ws -> {
             ws.onConnect(ctx -> {
-                String token = ctx.queryParam("token");
-                if (!AuthManager.instance().verifyToken(token)) {
+                if (!AuthManager.instance().verifyWebSocket(ctx)) {
                     log.warn("[Migration WS] 被拒绝: 无效 Token");
                     ctx.session.close();
                     return;

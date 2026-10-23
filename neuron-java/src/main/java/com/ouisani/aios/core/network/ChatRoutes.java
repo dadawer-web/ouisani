@@ -7,6 +7,9 @@ import com.google.gson.JsonParser;
 import com.ouisani.aios.core.llm.LlmProvider.ChatMessage;
 import com.ouisani.aios.core.llm.LlmRouter;
 import com.ouisani.aios.core.llm.LlmRouterHolder;
+import com.ouisani.aios.core.controlplane.application.ArtifactEvidenceApplicationService;
+import com.ouisani.aios.core.controlplane.application.CanonicalChatMemoryService;
+import com.ouisani.aios.core.controlplane.application.MemoryGovernanceService;
 import com.ouisani.aios.core.memory.MemoryLifecycleRuntime;
 import com.ouisani.aios.core.memory.MemoryRecallHook;
 import io.javalin.Javalin;
@@ -44,6 +47,24 @@ public final class ChatRoutes {
     private ChatRoutes() {}
 
     public static void attachTo(Javalin app) {
+        attachTo(app, (CanonicalChatMemoryService) null);
+    }
+
+    /**
+     * Mount Chat with the composition-owned canonical memory boundary.
+     * Passing a null service is retained only for source-compatible legacy
+     * experimental embeddings; the canonical server composition always
+     * supplies the service and therefore cannot fall back to global memory.
+     */
+    public static void attachTo(Javalin app, MemoryGovernanceService memory,
+                                ArtifactEvidenceApplicationService evidence) {
+        CanonicalChatMemoryService canonical = memory == null || evidence == null
+                ? null : new CanonicalChatMemoryService(memory, evidence,
+                java.time.Clock.systemUTC());
+        attachTo(app, canonical);
+    }
+
+    static void attachTo(Javalin app, CanonicalChatMemoryService canonicalChatMemory) {
         // ── POST /api/chat — SSE 流式对话 ──
         app.post("/api/chat", ctx -> {
             ctx.contentType("text/event-stream; charset=utf-8");
@@ -73,6 +94,7 @@ public final class ChatRoutes {
 
                 // ── 记忆注入：按最后一条 user 消息检索相关记忆 ──
                 String systemPrompt = BASE_SYSTEM_PROMPT;
+                String effectiveAgentId = req.agentId == null ? CHAT_AGENT_ID : req.agentId;
                 String lastUserQuery = req.messages.stream()
                         .filter(m -> "user".equals(m.role()))
                         .map(ChatMessage::contentAsString)
@@ -80,17 +102,34 @@ public final class ChatRoutes {
                         .orElse("");
                 captureUserMessage = lastUserQuery;
                 captureTurnId = java.util.UUID.randomUUID().toString();
-                MemoryLifecycleRuntime.turnStarted(
-                        req.tenantId, req.workflowId, req.sessionId,
-                        req.agentId, captureTurnId, lastUserQuery);
-                MemoryRecallHook.RecallResult recallResult = MemoryLifecycleRuntime.recall(
-                        req.tenantId, req.workflowId, req.sessionId,
-                        req.agentId, lastUserQuery, captureTurnId);
-                String recalled = recallResult.context();
-
-                log.info("[ChatRoutes] /api/chat: agentId={}, messages={}, memoryInjected={}, strategy={}, partial={}",
-                        req.agentId, req.messages.size(), recalled != null && !recalled.isBlank(),
-                        recallResult.effectiveStrategy(), recallResult.partial());
+                String recalled;
+                if (canonicalChatMemory != null) {
+                    // The authenticated session subject, not a browser
+                    // supplied header, is the canonical principal.  Missing
+                    // organization/Run/identity is a memory DENY; it never
+                    // reaches MemoryLifecycleRuntime or its global store.
+                    CanonicalChatMemoryService.ReadResult canonicalRecall =
+                            canonicalChatMemory.recall(new CanonicalChatMemoryService.Request(
+                                    req.organizationId, req.runId,
+                                    AuthManager.instance().verifiedIdentity(ctx),
+                                    effectiveAgentId, captureTurnId, lastUserQuery));
+                    recalled = canonicalRecall.context();
+                    log.info("[ChatRoutes] /api/chat canonical memory: agentId={}, records={}, code={}",
+                            effectiveAgentId, canonicalRecall.memoryIds().size(), canonicalRecall.code());
+                } else {
+                    // Explicit compatibility path for old embeddings that do
+                    // not provide a control-plane composition.
+                    MemoryLifecycleRuntime.turnStarted(
+                            req.organizationId, req.runId, req.sessionId,
+                            effectiveAgentId, captureTurnId, lastUserQuery);
+                    MemoryRecallHook.RecallResult recallResult = MemoryLifecycleRuntime.recall(
+                            req.organizationId, req.runId, req.sessionId,
+                            effectiveAgentId, lastUserQuery, captureTurnId);
+                    recalled = recallResult.context();
+                    log.info("[ChatRoutes] /api/chat legacy memory: agentId={}, messages={}, memoryInjected={}, strategy={}, partial={}",
+                            effectiveAgentId, req.messages.size(), recalled != null && !recalled.isBlank(),
+                            recallResult.effectiveStrategy(), recallResult.partial());
+                }
 
                 // ── 阻塞流式调用：onDelta 在同线程同步回调，逐 token 写 SSE ──
                 final OutputStream sink = out;
@@ -103,18 +142,49 @@ public final class ChatRoutes {
                         log.warn("[ChatRoutes] 写 SSE delta 失败: {}", e.getMessage());
                     }
                 });
-                MemoryLifecycleRuntime.turnCompleted(
-                        req.tenantId, req.workflowId, req.sessionId, req.agentId, captureTurnId,
-                        captureUserMessage, response, List.of());
+                if (canonicalChatMemory != null) {
+                    CanonicalChatMemoryService.CaptureResult captured = canonicalChatMemory
+                            .captureCompleted(new CanonicalChatMemoryService.Turn(
+                                    new CanonicalChatMemoryService.Request(
+                                            req.organizationId, req.runId,
+                                            AuthManager.instance().verifiedIdentity(ctx),
+                                            effectiveAgentId, captureTurnId, captureUserMessage),
+                                    captureUserMessage, response));
+                    if (captured.outcome() != CanonicalChatMemoryService.Outcome.CAPTURED
+                            && captured.outcome() != CanonicalChatMemoryService.Outcome.IDEMPOTENT) {
+                        log.warn("[ChatRoutes] canonical memory capture incomplete: code={}",
+                                captured.code());
+                    }
+                } else {
+                    MemoryLifecycleRuntime.turnCompleted(
+                            req.organizationId, req.runId, req.sessionId, effectiveAgentId,
+                            captureTurnId, captureUserMessage, response, List.of());
+                }
 
                 out.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
                 out.flush();
             } catch (Exception e) {
                 if (req != null && captureTurnId != null) {
-                    MemoryLifecycleRuntime.turnFailed(
-                            req.tenantId, req.workflowId, req.sessionId,
-                            req.agentId, captureTurnId,
-                            captureUserMessage, null, e);
+                    String effectiveAgentId = req.agentId == null ? CHAT_AGENT_ID : req.agentId;
+                    if (canonicalChatMemory != null) {
+                        CanonicalChatMemoryService.CaptureResult captured = canonicalChatMemory
+                                .captureFailed(new CanonicalChatMemoryService.Turn(
+                                        new CanonicalChatMemoryService.Request(
+                                                req.organizationId, req.runId,
+                                                AuthManager.instance().verifiedIdentity(ctx),
+                                                effectiveAgentId, captureTurnId, captureUserMessage),
+                                        captureUserMessage, null), "CHAT_TURN_FAILED");
+                        if (captured.outcome() != CanonicalChatMemoryService.Outcome.CAPTURED
+                                && captured.outcome() != CanonicalChatMemoryService.Outcome.IDEMPOTENT) {
+                            log.warn("[ChatRoutes] canonical failed-turn capture incomplete: code={}",
+                                    captured.code());
+                        }
+                    } else {
+                        MemoryLifecycleRuntime.turnFailed(
+                                req.organizationId, req.runId, req.sessionId,
+                                effectiveAgentId, captureTurnId,
+                                captureUserMessage, null, e);
+                    }
                 }
                 log.error("[ChatRoutes] /api/chat 失败: {}", e.getMessage(), e);
                 try {
@@ -143,12 +213,9 @@ public final class ChatRoutes {
     /** 解析请求体：{ agentId?, messages:[{role,content}], systemPrompt? } */
     private static ChatRequest parseRequest(String body) {
         JsonObject root = JsonParser.parseString(body).getAsJsonObject();
-        String agentId = root.has("agentId") && !root.get("agentId").isJsonNull()
-                ? root.get("agentId").getAsString() : CHAT_AGENT_ID;
-        String tenantId = root.has("tenantId") && !root.get("tenantId").isJsonNull()
-                ? root.get("tenantId").getAsString() : null;
-        String workflowId = root.has("workflowId") && !root.get("workflowId").isJsonNull()
-                ? root.get("workflowId").getAsString() : null;
+        String agentId = optional(root, "agentId");
+        String tenantId = first(root, "organizationId", "tenantId");
+        String workflowId = first(root, "runId", "workflowId");
         String sessionId = root.has("sessionId") && !root.get("sessionId").isJsonNull()
                 ? root.get("sessionId").getAsString() : null;
 
@@ -171,26 +238,21 @@ public final class ChatRoutes {
         return new ChatRequest(agentId, tenantId, workflowId, sessionId, messages);
     }
 
-    /** 安全检索记忆 — 任何异常都跳过（记忆是可选增强，不阻断对话） */
-    private static String retrieveMemorySafely(String agentId, String query) {
-        return MemoryLifecycleRuntime.recallContext(null, null, null, agentId, query);
-        /*
-        if (agentId == null || query == null || query.isBlank()) return "";
-        try {
-            var provider = MemoryManager.getInstance().currentProvider();
-            if (provider == null) return "";
-            return provider.retrieve(agentId, query);
-        } catch (Exception e) {
-            log.warn("[ChatRoutes] 记忆检索失败（已跳过）: {}", e.getMessage());
-            return "";
-        }
-    */
+    private static String first(JsonObject root, String primary, String compatibility) {
+        String value = optional(root, primary);
+        return value == null ? optional(root, compatibility) : value;
+    }
+
+    private static String optional(JsonObject root, String name) {
+        if (!root.has(name) || root.get(name).isJsonNull()) return null;
+        String value = root.get(name).getAsString();
+        return value == null || value.isBlank() ? null : value.trim();
     }
 
     private static void writeEvent(OutputStream out, Map<String, String> payload) throws Exception {
         out.write(("data: " + GSON.toJson(payload) + "\n\n").getBytes(StandardCharsets.UTF_8));
     }
 
-    private record ChatRequest(String agentId, String tenantId, String workflowId,
+    private record ChatRequest(String agentId, String organizationId, String runId,
                                String sessionId, List<ChatMessage> messages) {}
 }

@@ -157,9 +157,28 @@ public final class MemoryViewerRoutes {
             return new RouteResult(400, "{\"error\":\"agentId required\"}");
         }
         List<MemoryRecord> records = store.listCurrent(agentId);
+        VersionedMemoryStore.MemoryStoreStatus status = store.status();
         StringBuilder sb = new StringBuilder();
         sb.append("{\"agentId\":\"").append(escapeJson(agentId)).append("\",");
         sb.append("\"count\":").append(records.size()).append(",");
+        sb.append("\"provider\":\"").append(escapeJson(status.provider())).append("\",");
+        sb.append("\"persistent\":").append(status.persistent()).append(",");
+        sb.append("\"totalRecordCount\":").append(status.totalRecordCount()).append(",");
+        sb.append("\"lastWriteAt\":").append(status.lastWriteAt()).append(",");
+        sb.append("\"lastWriteStatus\":\"")
+                .append(escapeJson(status.lastWriteStatus())).append("\",");
+        if (status.lastWriteError() == null) {
+            sb.append("\"lastWriteError\":null,");
+        } else {
+            sb.append("\"lastWriteError\":\"")
+                    .append(escapeJson(status.lastWriteError())).append("\",");
+        }
+        if (status.storageLocation() == null) {
+            sb.append("\"storageLocation\":null,");
+        } else {
+            sb.append("\"storageLocation\":\"")
+                    .append(escapeJson(status.storageLocation())).append("\",");
+        }
         sb.append("\"memories\":[");
         for (int i = 0; i < records.size(); i++) {
             if (i > 0) sb.append(",");
@@ -459,7 +478,7 @@ public final class MemoryViewerRoutes {
     /** 应用 RouteResult 到 Javalin ctx */
     private static void applyResult(io.javalin.http.Context ctx, RouteResult rr) {
         ctx.status(rr.status());
-        ctx.header("Access-Control-Allow-Origin", "*");
+        CorsSupport.apply(ctx);
         ctx.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
         ctx.header("Access-Control-Allow-Headers", "Content-Type");
         ctx.contentType("application/json");
@@ -468,7 +487,7 @@ public final class MemoryViewerRoutes {
 
     /** CORS 预检响应 */
     private static void corsOptions(io.javalin.http.Context ctx) {
-        ctx.header("Access-Control-Allow-Origin", "*");
+        CorsSupport.apply(ctx);
         ctx.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
         ctx.header("Access-Control-Allow-Headers", "Content-Type");
         ctx.result("");

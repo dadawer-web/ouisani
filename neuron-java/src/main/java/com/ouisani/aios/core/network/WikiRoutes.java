@@ -77,18 +77,7 @@ public final class WikiRoutes {
     }
 
     private static boolean authorized(io.javalin.http.Context ctx) {
-        String token = ctx.queryParam("token");
-        if (token == null) {
-            String header = ctx.header("Authorization");
-            if (header != null && header.startsWith("Bearer ")) token = header.substring(7);
-        }
-        if (!AuthManager.instance().verifyToken(token)) {
-            ctx.status(401);
-            ctx.contentType("application/json");
-            ctx.json(Map.of("error", "unauthorized"));
-            return false;
-        }
-        return true;
+        return AuthManager.instance().authorize(ctx);
     }
 
     private static boolean confirmationValue(String raw) {
@@ -113,7 +102,7 @@ public final class WikiRoutes {
     }
 
     private static void cors(io.javalin.http.Context ctx, String methods) {
-        ctx.header("Access-Control-Allow-Origin", "*");
+        CorsSupport.apply(ctx);
         ctx.header("Access-Control-Allow-Methods", methods);
         ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
         ctx.result("");

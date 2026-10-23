@@ -60,18 +60,11 @@ public final class SkillRoutes {
     }
 
     private static boolean authorized(io.javalin.http.Context ctx) {
-        String token = ctx.queryParam("token");
-        String header = ctx.header("Authorization");
-        if (token == null && header != null && header.startsWith("Bearer ")) token = header.substring(7);
-        if (!AuthManager.instance().verifyToken(token)) {
-            ctx.status(401).json(Map.of("error", "unauthorized"));
-            return false;
-        }
-        return true;
+        return AuthManager.instance().authorize(ctx);
     }
 
     private static void cors(io.javalin.http.Context ctx) {
-        ctx.header("Access-Control-Allow-Origin", "*");
+        CorsSupport.apply(ctx);
         ctx.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
         ctx.result("");

@@ -8,6 +8,14 @@ import com.ouisani.aios.core.VfsManager;
 import com.ouisani.aios.core.syscall.SyscallDispatcher;
 import com.ouisani.aios.core.syscall.SyscallRequest;
 import com.ouisani.aios.core.TaskScheduler;
+import com.ouisani.aios.core.config.RuntimeProfile;
+import com.ouisani.aios.core.controlplane.application.CanonicalWorkflowApplicationService;
+import com.ouisani.aios.core.controlplane.application.ApprovalService;
+import com.ouisani.aios.core.controlplane.application.ArtifactEvidenceApplicationService;
+import com.ouisani.aios.core.controlplane.application.MemoryGovernanceService;
+import com.ouisani.aios.core.controlplane.application.MissionRoutePort;
+import com.ouisani.aios.core.controlplane.application.RunApplicationService;
+import com.ouisani.aios.core.controlplane.integration.ControlPlaneGatewayComposition;
 import com.ouisani.aios.core.ipc.SignalType;
 import com.ouisani.aios.core.ipc.VariablePool;
 import com.ouisani.aios.core.trace.TraceSpan;
@@ -17,8 +25,6 @@ import com.ouisani.aios.core.workspace.ProjectWorkspaceManager.ProjectWorkspace;
 import com.ouisani.aios.user.apps.omnifactory.OmniMotherAgent;
 import com.ouisani.aios.user.apps.omnifactory.OperatorAgent;
 import com.ouisani.aios.user.apps.omnifactory.TopologyCompiler;
-import com.ouisani.aios.user.apps.omnifactory.WorkflowEngine;
-import com.ouisani.aios.user.apps.omnifactory.WorkflowManifest;
 import com.ouisani.aios.user.sdk.AbstractAgent;
 import com.ouisani.aios.user.sdk.AiosSdk;
 import io.javalin.Javalin;
@@ -45,7 +51,7 @@ import java.io.IOException;
  *
  * <h3>前端示例：</h3>
  * <pre>
- * const ws = new WebSocket("ws://localhost:8080/api/app/data_pipeline/stream?token=${AIOS_GATEWAY_SECRET}");
+ * const ws = new WebSocket("ws://localhost:8080/api/app/data_pipeline/stream");
  * ws.onmessage = (e) => console.log("App output:", e.data);
  * ws.send(JSON.stringify({command: "run", args: ["--verbose"]}));
  * </pre>
@@ -65,13 +71,97 @@ public class AppGateway {
     private static final Set<WsContext> dashboardObservers = ConcurrentHashMap.newKeySet();
 
     public static void attachTo(Javalin app) {
+        // The source-compatible overload must be safe by default.  Legacy
+        // callers that really need research/remote routes must opt in with
+        // the explicit experimental entry point below; a missing profile must
+        // never silently widen the side-effect surface.
+        attachTo(app, RuntimeProfile.LOCAL);
+    }
+
+    /** Explicit compatibility entry point for the old experimental surface. */
+    public static void attachExperimentalTo(Javalin app) {
+        attachTo(app, RuntimeProfile.EXPERIMENTAL);
+    }
+
+    /**
+     * Profile-aware assembly.  The legacy overload remains for explicit
+     * integrations, while local/test/team startup installs only the session
+     * bootstrap and leaves workflow, VFS bridge, A2A/MCP and browser routes
+     * unassembled until experimental opt-in.
+     */
+    public static void attachTo(Javalin app, RuntimeProfile profile) {
+        attachTo(app, profile, null, null);
+    }
+
+    /**
+     * Profile-aware assembly with an explicit canonical workflow launcher.
+     * A null launcher is intentional: the deploy route returns a structured
+     * configuration error instead of reviving the old global DAG engine
+     * path.
+     */
+    public static void attachTo(Javalin app, RuntimeProfile profile,
+                                CanonicalWorkflowApplicationService workflowLauncher) {
+        attachTo(app, profile, workflowLauncher, null);
+    }
+
+    /** Full composition hook used by the server and by transport tests. */
+    public static void attachTo(Javalin app, RuntimeProfile profile,
+                                CanonicalWorkflowApplicationService workflowLauncher,
+                                MissionRoutePort missionRoutes) {
+        attachTo(app, profile, workflowLauncher, missionRoutes, null);
+    }
+
+    /** Full composition hook including the injected Run control boundary. */
+    public static void attachTo(Javalin app, RuntimeProfile profile,
+                                CanonicalWorkflowApplicationService workflowLauncher,
+                                MissionRoutePort missionRoutes,
+                                RunApplicationService runControls) {
+        attachTo(app, profile, workflowLauncher, missionRoutes, runControls, null);
+    }
+
+    /**
+     * Full composition hook including the persistent approval compatibility
+     * boundary.  The nullable service keeps the old experimental embedding
+     * source-compatible; a configured control-plane server always passes it.
+     */
+    public static void attachTo(Javalin app, RuntimeProfile profile,
+                                CanonicalWorkflowApplicationService workflowLauncher,
+                                MissionRoutePort missionRoutes,
+                                RunApplicationService runControls,
+                                ApprovalService approvalService) {
+        attachTo(app, profile, workflowLauncher, missionRoutes, runControls,
+                approvalService, null);
+    }
+
+    /**
+     * Full server composition.  The versioned control-plane RouteModule is
+     * assembled for every profile that owns a composition; legacy /api
+     * routes remain restricted to the explicit experimental profile below.
+     */
+    public static void attachTo(Javalin app, RuntimeProfile profile,
+                                CanonicalWorkflowApplicationService workflowLauncher,
+                                MissionRoutePort missionRoutes,
+                                RunApplicationService runControls,
+                                ApprovalService approvalService,
+                                ControlPlaneGatewayComposition controlPlane) {
+        // Short-lived browser session bootstrap; all other routes remain
+        // behind the global AuthManager boundary.
+        AuthSessionRoutes.attachTo(app);
+
+        if (controlPlane != null) {
+            ControlPlaneRouteModule.attachTo(app, controlPlane);
+        }
+
+        if (profile != RuntimeProfile.EXPERIMENTAL) {
+            log.warn("[Gateway] profile={}：实验/研究/远程副作用路由未装配", profile.value());
+            return;
+        }
+
         app.ws("/api/app/{app_name}/stream", ws -> {
             ws.onConnect(ctx -> {
                 String appName = ctx.pathParam("app_name");
 
-                // Auth check
-                String token = ctx.queryParam("token");
-                if (!AuthManager.instance().verifyToken(token)) {
+                if (!AuthManager.instance().verifyWebSocket(ctx)) {
                     log.warn("[Gateway] 未授权的 WebSocket 连接尝试，应用: {}", appName);
                     System.out.printf("  🚫 [Gateway] 未授权连接被拒绝，应用: %s%n", appName);
                     ctx.session.close();
@@ -148,8 +238,7 @@ public class AppGateway {
         // ════════════════════════════════════════════════════════════════
         app.ws("/api/dashboard/alerts", ws -> {
             ws.onConnect(ctx -> {
-                String token = ctx.queryParam("token");
-                if (!AuthManager.instance().verifyToken(token)) {
+                if (!AuthManager.instance().verifyWebSocket(ctx)) {
                     log.warn("[Gateway] 未授权的 Dashboard WebSocket 连接尝试");
                     ctx.session.close();
                     return;
@@ -191,8 +280,7 @@ public class AppGateway {
         // ════════════════════════════════════════════════════════════════
         app.ws("/api/app/god_hand/control", ws -> {
             ws.onConnect(ctx -> {
-                String token = ctx.queryParam("token");
-                if (!AuthManager.instance().verifyToken(token)) {
+                if (!AuthManager.instance().verifyWebSocket(ctx)) {
                     log.warn("[Gateway] 未授权的 God Hand WebSocket 连接尝试");
                     ctx.session.close();
                     return;
@@ -251,8 +339,7 @@ public class AppGateway {
         // ════════════════════════════════════════════════════════════════
         app.ws("/api/workflow/control", ws -> {
             ws.onConnect(ctx -> {
-                String token = ctx.queryParam("token");
-                if (!AuthManager.instance().verifyToken(token)) {
+                if (!AuthManager.instance().verifyWebSocket(ctx)) {
                     log.warn("[Gateway] 未授权的 Workflow 控制通道 WebSocket 连接尝试");
                     ctx.session.close();
                     return;
@@ -388,7 +475,7 @@ public class AppGateway {
 
         // CORS 预检支持
         app.options("/api/workflow/compile", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -407,54 +494,44 @@ public class AppGateway {
             log.info("[App Gateway] 收到来自 Dashboard 的 Omni-Workflow 负载。大小: {} 字节。", payload.length());
 
             try {
-                // 解析 JSON → WorkflowManifest
-                WorkflowManifest manifest = GatewayJsonParser.parseWorkflowManifest(payload);
-
-                System.out.printf("[App Gateway] 已解析工作流 '%s'，包含 %d 个节点。%n",
-                        manifest.workflowName(), manifest.nodes().size());
-                log.info("[App Gateway] 已解析工作流 '{}'，包含 {} 个节点。",
-                        manifest.workflowName(), manifest.nodes().size());
-
-                // 通过 DAG 引擎并发调度 — 无依赖节点自动并行执行
-                // 不再直接 spawn 单个 OmniMotherAgent 串行处理所有节点
-                // DAG 引擎会为每个节点动态创建 Agent（OmniMotherAgent 或 OperatorAgent），
-                // 利用 CompletableFuture + 虚拟线程实现拓扑级并发
-                //
-                // 异步启动 DAG 引擎，避免阻塞 HTTP 请求线程
-                Thread.startVirtualThread(() -> {
-                    try {
-                        WorkflowEngine.getInstance().executeDag(
-                                manifest.nodes(),
-                                manifest.workflowName(),
-                                manifest.enabledSkills(),
-                                manifest.enabledRoles(),
-                                manifest.missionId()
-                        );
-                        System.out.printf("[App Gateway] DAG 引擎执行完成，工作流: %s%n", manifest.workflowName());
-                    } catch (Exception e) {
-                        System.err.printf("[App Gateway] DAG 引擎执行异常: %s%n", e.getMessage());
-                        log.error("[App Gateway] DAG 引擎执行异常", e);
-                    }
-                });
-
-                System.out.printf("[App Gateway] DAG 引擎已异步启动，%d 个节点将按拓扑并发执行。%n", manifest.nodes().size());
-                log.info("[App Gateway] DAG 引擎已异步启动，{} 个节点将按拓扑并发执行。", manifest.nodes().size());
-
+                if (workflowLauncher == null) {
+                    ctx.status(503);
+                    ctx.json(Map.of("status", "error",
+                            "code", "CONTROL_PLANE_LAUNCHER_NOT_CONFIGURED",
+                            "message", "canonical workflow launcher is not configured"));
+                    return;
+                }
+                var manifest = ControlPlaneWorkflowRequestParser.parse(payload);
+                var result = workflowLauncher.launch(manifest);
+                int status = switch (result.status()) {
+                    case STARTED, IDEMPOTENT -> 202;
+                    case BLOCKED -> 409;
+                    case REJECTED -> 422;
+                };
+                ctx.status(status);
                 ctx.contentType("application/json");
-                ctx.result("{\"status\":\"success\",\"message\":\"创世进程已启动\"}");
-                System.out.println("[App Gateway] 外部 API 已就绪。准备接收 N 节点拓扑。");
-            } catch (Exception e) {
-                System.out.printf("[App Gateway] 解析工作流负载失败: %s%n", e.getMessage());
-                log.error("[App Gateway] 解析工作流负载失败", e);
+                ctx.json(Map.of("status", result.status().name().toLowerCase(Locale.ROOT),
+                        "code", result.code(), "message", result.message(),
+                        "runId", result.runId().value()));
+                log.info("[App Gateway] canonical run route result: status={}, runId={}, code={}",
+                        result.status(), result.runId().value(), result.code());
+            } catch (ControlPlaneWorkflowRequestParser.RequestException e) {
                 ctx.status(400);
                 ctx.contentType("application/json");
-                ctx.result("{\"status\":\"error\",\"message\":\"" + e.getMessage().replace("\"", "'") + "\"}");
+                ctx.json(Map.of("status", "error", "code", e.code(), "message", e.getMessage()));
+            } catch (Exception e) {
+                System.out.printf("[App Gateway] canonical workflow dispatch failed: %s%n", e.getMessage());
+                log.error("[App Gateway] canonical workflow dispatch failed", e);
+                ctx.status(422);
+                ctx.contentType("application/json");
+                ctx.json(Map.of("status", "error", "code", "WORKFLOW_DISPATCH_REJECTED",
+                        "message", "canonical workflow dispatch was rejected"));
             }
         });
 
         // CORS 预检支持 — 允许前端跨域访问
         app.options("/api/workflow/deploy", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -503,7 +580,7 @@ public class AppGateway {
 
         // CORS 预检支持
         app.options("/api/registry/catalogs", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -511,7 +588,7 @@ public class AppGateway {
 
         // 为所有 /api/* 路由添加 CORS 头
         app.before("/api/*", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
         });
 
@@ -638,7 +715,7 @@ public class AppGateway {
 
         // CORS 预检支持
         app.options("/api/recovery/pending", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -664,7 +741,7 @@ public class AppGateway {
 
         // CORS 预检支持
         app.options("/api/recovery/{nodeId}/resume", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -684,23 +761,31 @@ public class AppGateway {
         // Wiki 编译层 — 从受治理 MemoryRecord 按需投影；不维护第二份正文存储
         WikiRoutes.attachTo(app);
 
-        // 普通对话 — POST /api/chat（SSE 逐 token，复用 LlmRouter + 记忆注入）
-        ChatRoutes.attachTo(app);
+        // 普通对话 — POST /api/chat（SSE 逐 token；canonical composition
+        // owns Chat memory, while the no-composition overload remains an
+        // explicit compatibility path for old experimental embeddings）
+        MemoryGovernanceService canonicalMemory = controlPlane == null
+                ? null : controlPlane.memoryGovernance();
+        ArtifactEvidenceApplicationService canonicalEvidence = controlPlane == null
+                ? null : controlPlane.artifacts();
+        ChatRoutes.attachTo(app, canonicalMemory, canonicalEvidence);
 
         // 工作流产物 — GET /api/artifacts/{workflowId}[/file]（列出/读取 factory 产物文件）
         ArtifactRoutes.attachTo(app);
 
-        // Run 控制台 — 列表、节点快照、暂停/继续/取消和统一审计时间线
-        RunRoutes.attachTo(app);
+        // Legacy Mission/Run/Approval paths remain available only through an
+        // explicit compatibility adapter in the experimental profile.
+        LegacyControlPlaneApiAdapter.attachTo(app, missionRoutes, runControls,
+                approvalService);
 
-        // Mission 连续任务 — 目标、状态、审批、知识/产物、计划和完成汇报
-        MissionRoutes.attachTo(app);
+        // iCAN 预演 — 可重复展示 Mission → Agent → 记忆 → 审批 → 恢复 → 产物闭环
+        IcanRehearsalRoutes.attachTo(app);
 
         // 系统告警流 — WS /api/system/alerts（内核崩溃/紧急停止/死信队列/成本告警/工作流挂起/安全/心跳）
         SystemAlertRoutes.attachTo(app);
 
-        // 工具权限审批流 — WS /api/permission/stream（桥接 PermissionChecker ASK 到前端弹窗，支持 standing scoped approvals）
-        PermissionApprovalRoutes.attachTo(app);
+        // 前端运行时权限模式 — GET/POST/DELETE /api/permission/mode（认证后切换免确认）
+        PermissionModeRoutes.attachTo(app);
         SkillRoutes.attachTo(app);
         DiffRoutes.attachTo(app);
         BrowserWorkspaceRoutes.attachTo(app);

@@ -39,6 +39,7 @@ final class SystemStreamRoutes {
     private static final String[] STREAM_CHANNELS = {
             "sys.telemetry.metrics",       // 系统指标
             "sys.eventbus.logs",           // 内核事件总线日志
+            "sys.backend.logs",            // SLF4J/stdout/stderr 后端状态日志
             "sys.dag.events",              // DAG 节点状态变更
             "sys.telemetry.events",        // 自愈/恢复/Core Dump（RecoveryOrchestrator）
             "sys.semantic.crash",          // 节点语义崩溃
@@ -68,8 +69,7 @@ final class SystemStreamRoutes {
         // 在 onClose 时注销，防止连接断开后 EventBus 继续推送导致 OOM。
         app.ws("/api/system/stream", ws -> {
             ws.onConnect(ctx -> {
-                String token = ctx.queryParam("token");
-                if (!AuthManager.instance().verifyToken(token)) {
+                if (!AuthManager.instance().verifyWebSocket(ctx)) {
                     log.warn("[System Stream] 未授权连接被拒绝");
                     ctx.session.close();
                     return;
@@ -101,6 +101,15 @@ final class SystemStreamRoutes {
 
                 // 保存此连接的所有 handler，断开时批量注销
                 systemStreamSubscriptions.put(sessionId, handlers);
+
+                // Replay a bounded backend-log tail so the panel is useful
+                // immediately after a page refresh, even while the system is idle.
+                List<String> recentLogs = BackendLogBridge.recent();
+                if (recentLogs.isEmpty()) recentLogs = List.of(BackendLogBridge.connectedSnapshot());
+                for (String event : recentLogs) {
+                    if (!ctx.session.isOpen()) break;
+                    ctx.send("{\"channel\":\"sys.backend.logs\",\"message\":" + event + "}");
+                }
 
                 log.info("[System Stream] 客户端已连接并注册 EventBus 监听器。总数: {}, sessionId: {}",
                         systemStreamClients.size(), sessionId);

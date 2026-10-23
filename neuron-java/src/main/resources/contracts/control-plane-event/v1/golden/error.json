@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0",
+  "eventId": "event-error-1",
+  "type": "ERROR",
+  "sequence": 0,
+  "timestamp": "2026-01-01T00:00:00Z",
+  "traceId": "trace-error-1",
+  "payload": {
+    "kind": "ERROR",
+    "fields": {
+      "code": "LEASE_EXPIRED",
+      "message": "the execution lease is no longer valid",
+      "retryable": "false"
+    }
+  }
+}

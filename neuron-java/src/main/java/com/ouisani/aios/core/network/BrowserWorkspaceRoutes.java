@@ -29,6 +29,6 @@ public final class BrowserWorkspaceRoutes {
     }
     private static JsonObject parse(String raw) { try { var e= JsonParser.parseString(raw==null?"{}":raw); return e.isJsonObject()?e.getAsJsonObject():new JsonObject(); } catch(Exception e){return new JsonObject();} }
     private static String str(JsonObject b,String k){try{return b.has(k)&&!b.get(k).isJsonNull()?b.get(k).getAsString():null;}catch(Exception e){return null;}}
-    private static boolean auth(io.javalin.http.Context c){String t=c.queryParam("token"),h=c.header("Authorization");if(t==null&&h!=null&&h.startsWith("Bearer "))t=h.substring(7);if(!AuthManager.instance().verifyToken(t)){c.status(401).json(Map.of("error","unauthorized"));return false;}return true;}
-    private static void cors(io.javalin.http.Context c){c.header("Access-Control-Allow-Origin","*");c.header("Access-Control-Allow-Methods","GET, POST, DELETE, OPTIONS");c.header("Access-Control-Allow-Headers","Content-Type, Authorization");c.result("");}
+    private static boolean auth(io.javalin.http.Context c){return AuthManager.instance().authorize(c);}
+    private static void cors(io.javalin.http.Context c){CorsSupport.apply(c);c.header("Access-Control-Allow-Methods","GET, POST, DELETE, OPTIONS");c.header("Access-Control-Allow-Headers","Content-Type, Authorization");c.result("");}
 }

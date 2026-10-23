@@ -45,8 +45,15 @@ final class ManagementRoutes {
             String body = ctx.body();
             A2aMessage message = A2aMessage.fromJson(body);
             if (message != null) {
-                A2aFederation.getInstance().handleIncomingMessage(message);
-                ctx.result("{\"status\":\"received\"}");
+                A2aFederation.RemoteIngressResult result =
+                        A2aFederation.getInstance().handleIncomingRemoteMessage(
+                                message, ctx.header("X-A2A-Signature"));
+                boolean accepted = result.status() != A2aFederation.Status.REJECTED;
+                int status = accepted ? 200 : forbiddenRemoteReason(result.reasonCode()) ? 403 : 400;
+                ctx.status(status).contentType("application/json").result(
+                        "{\"status\":\"" + result.status().name().toLowerCase(Locale.ROOT)
+                                + "\",\"eventId\":" + jsonString(result.eventId())
+                                + ",\"reasonCode\":\"" + jsonSafe(result.reasonCode()) + "\"}");
             } else {
                 ctx.status(400).result("{\"error\":\"Invalid A2A message\"}");
             }
@@ -76,13 +83,31 @@ final class ManagementRoutes {
             String body = ctx.body();
             String nodeId = GatewayJsonParser.extractJsonField(body, "nodeId");
             String endpoint = GatewayJsonParser.extractJsonField(body, "endpoint");
-            if (nodeId == null || endpoint == null) {
-                ctx.status(400).result("{\"error\":\"Missing nodeId or endpoint\"}");
+            String trustAnchorRef = GatewayJsonParser.extractJsonField(body, "trustAnchorRef");
+            if (nodeId == null || endpoint == null || trustAnchorRef == null
+                    || trustAnchorRef.isBlank()) {
+                ctx.status(400).contentType("application/json").result(
+                        "{\"code\":\"A2A_TRUST_ANCHOR_REQUIRED\",\"message\":\"trustAnchorRef is required\"}");
                 return;
             }
-            A2aNodeDescriptor descriptor = new A2aNodeDescriptor(nodeId, endpoint);
-            A2aFederation.getInstance().registerRemoteNode(descriptor);
-            ctx.result("{\"status\":\"registered\",\"nodeId\":\"" + nodeId + "\"}");
+            try {
+                A2aNodeDescriptor descriptor = new A2aNodeDescriptor(nodeId, endpoint, trustAnchorRef);
+                A2aFederation.RegistrationResult result =
+                        A2aFederation.getInstance().registerRemoteNode(descriptor);
+                if (result.status() == A2aFederation.RegistrationStatus.REJECTED) {
+                    ctx.status(409).contentType("application/json").result(
+                            "{\"code\":\"" + jsonSafe(result.reasonCode())
+                                    + "\",\"message\":\"remote node registration rejected\"}");
+                    return;
+                }
+                ctx.contentType("application/json").result(
+                        "{\"status\":\"" + result.status().name().toLowerCase(Locale.ROOT)
+                                + "\",\"nodeId\":\"" + jsonSafe(result.nodeId())
+                                + "\",\"reasonCode\":\"" + jsonSafe(result.reasonCode()) + "\"}");
+            } catch (IllegalArgumentException invalid) {
+                ctx.status(400).contentType("application/json").result(
+                        "{\"code\":\"A2A_NODE_REGISTRATION_INVALID\",\"message\":\"invalid registration\"}");
+            }
         });
 
         log.info("[App Gateway] A2A 通信协议端点已挂载");
@@ -114,7 +139,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/mcp/servers", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -178,7 +203,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/mcp/mount", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -193,7 +218,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/mcp/unmount/{name}", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -231,7 +256,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/skills", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -250,7 +275,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/skills/{name}/activate", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -269,7 +294,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/skills/{name}/deactivate", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -299,7 +324,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/tracing/spans", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -314,7 +339,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/tracing/flush", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -334,7 +359,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/tracing/status", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -368,7 +393,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/handoff/targets", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -396,7 +421,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/handoff/history", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -428,7 +453,7 @@ final class ManagementRoutes {
         });
 
         app.options("/api/handoff/register", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -436,5 +461,20 @@ final class ManagementRoutes {
 
         log.info("[App Gateway] Handoff 管理 API 已挂载: /api/handoff/targets, /api/handoff/history, /api/handoff/register");
         System.out.println("  ✓ [App Gateway] Handoff 管理 API: /api/handoff/targets, /api/handoff/history, /api/handoff/register");
+    }
+
+    private static boolean forbiddenRemoteReason(String reason) {
+        return reason != null && (reason.contains("SOURCE_NODE") || reason.contains("TARGET_NODE")
+                || reason.contains("SOURCE_AGENT") || reason.contains("TARGET_AGENT"));
+    }
+
+    private static String jsonString(String value) {
+        return value == null ? "null" : "\"" + jsonSafe(value) + "\"";
+    }
+
+    private static String jsonSafe(String value) {
+        if (value == null) return "";
+        return value.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\r", " ").replace("\n", " ");
     }
 }

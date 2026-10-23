@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "1.0",
+  "messageType": "cancel.request",
+  "payload": {
+    "requestId": "req-cancel-001",
+    "idempotencyKey": "cancel-key-001",
+    "executorId": "executor-reference",
+    "organizationId": "org-alpha",
+    "runId": "run-alpha",
+    "reason": "operator_requested",
+    "requestedAt": "2026-08-29T00:00:03Z"
+  }
+}

@@ -60,8 +60,7 @@ final class SystemAlertRoutes {
     static void attachTo(Javalin app) {
         app.ws("/api/system/alerts", ws -> {
             ws.onConnect(ctx -> {
-                String token = ctx.queryParam("token");
-                if (!AuthManager.instance().verifyToken(token)) {
+                if (!AuthManager.instance().verifyWebSocket(ctx)) {
                     log.warn("[SystemAlerts] 未授权连接被拒绝");
                     ctx.session.close();
                     return;

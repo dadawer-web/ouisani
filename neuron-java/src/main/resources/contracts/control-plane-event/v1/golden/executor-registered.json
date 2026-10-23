@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0",
+  "eventId": "event-executor-registered-1",
+  "type": "EXECUTOR_REGISTERED",
+  "sequence": 0,
+  "timestamp": "2026-01-01T00:00:00Z",
+  "traceId": "trace-executor-1",
+  "executorId": "executor-http-1",
+  "payload": {
+    "kind": "EXECUTOR_REGISTERED",
+    "fields": {
+      "adapterType": "reference-http",
+      "protocolVersion": "1.0"
+    }
+  }
+}

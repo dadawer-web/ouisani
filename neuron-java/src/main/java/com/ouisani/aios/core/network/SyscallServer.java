@@ -4,12 +4,27 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ouisani.aios.core.AgentTask;
 import com.ouisani.aios.core.TaskScheduler;
 import com.ouisani.aios.core.VfsManager;
+import com.ouisani.aios.core.config.AiosPaths;
+import com.ouisani.aios.core.config.DefaultProductProfile;
+import com.ouisani.aios.core.config.NeuronConfig;
+import com.ouisani.aios.core.config.RuntimeProfile;
+import com.ouisani.aios.core.config.StartupValidator;
+import com.ouisani.aios.core.controlplane.integration.ControlPlaneGatewayComposition;
+import com.ouisani.aios.core.controlplane.integration.LocalAdapterComposition;
+import com.ouisani.aios.core.controlplane.integration.LegacyWorkflowEngineGateway;
 import com.ouisani.aios.core.mcp.McpServer;
+import com.ouisani.aios.core.persistence.sqlite.SqliteConnectionFactory;
+import com.ouisani.aios.core.persistence.sqlite.SqliteDatabaseConfig;
+import com.ouisani.aios.core.persistence.sqlite.ControlPlaneMigrations;
+import com.ouisani.aios.core.persistence.sqlite.SqliteMigrationRunner;
+import com.ouisani.aios.core.tool.ToolSdk;
+import com.ouisani.aios.user.sdk.AiosSdk;
 import com.ouisani.aios.core.snapshot.ProcessSnapshot;
 import com.ouisani.aios.core.snapshot.SnapshotManager;
 import com.ouisani.aios.core.syscall.SyscallDispatcher;
 import com.ouisani.aios.core.syscall.SyscallRequest;
 import com.ouisani.aios.core.syscall.SyscallResponse;
+import com.ouisani.aios.core.memory.MemoryManager;
 import com.ouisani.aios.vfs.WebSocketNode;
 import com.ouisani.aios.vfs.RemoteDeviceMountNode;
 import com.ouisani.aios.vfs.DeviceOfflineException;
@@ -69,6 +84,8 @@ public class SyscallServer {
 
     private final TaskScheduler scheduler;
     private final McpServer mcpServer;
+    /** Injected at the legacy shell boundary; adapter execution never resolves it globally. */
+    private final ToolSdk toolSdk;
     private final AtomicInteger pidCounter = new AtomicInteger(1);
     private final Map<String, WebSocketNode> wsNodes = new ConcurrentHashMap<>();
     private final Map<String, RemoteDeviceMountNode> remoteDevices = new ConcurrentHashMap<>();
@@ -78,15 +95,25 @@ public class SyscallServer {
     private final Set<WsContext> systemStreamClients = ConcurrentHashMap.newKeySet();
     /** 每个 WebSocket 连接对应的 EventBus 订阅处理器，用于断开时注销 */
     private final Map<String, List<Consumer<String>>> systemStreamSubscriptions = new ConcurrentHashMap<>();
+    private volatile RuntimeProfile runtimeProfile = RuntimeProfile.LOCAL;
+    private volatile int controlPlaneSchemaVersion;
+    private volatile NeuronConfig loadedConfig;
+    private volatile ControlPlaneGatewayComposition controlPlaneComposition;
+    private volatile java.util.concurrent.ScheduledExecutorService executorHealthMonitor;
     private Javalin app;
 
     public SyscallServer(TaskScheduler scheduler) {
-        this(scheduler, null);
+        this(scheduler, null, AiosSdk.getInstance());
     }
 
     public SyscallServer(TaskScheduler scheduler, McpServer mcpServer) {
+        this(scheduler, mcpServer, AiosSdk.getInstance());
+    }
+
+    public SyscallServer(TaskScheduler scheduler, McpServer mcpServer, ToolSdk toolSdk) {
         this.scheduler = scheduler;
         this.mcpServer = mcpServer;
+        this.toolSdk = java.util.Objects.requireNonNull(toolSdk, "ToolSdk must not be null");
 
         // Subscribe to EventBus sys.telemetry.metrics channel and forward to WebSocket dashboard clients
         EventBus.instance().subscribe("sys.telemetry.metrics", payload -> {
@@ -102,6 +129,90 @@ public class SyscallServer {
     }
 
     public void start(int port) {
+        start(NeuronConfig.load(new String[]{"--port=" + port}));
+    }
+
+    /**
+     * 使用一次加载且已校验的配置启动网关；旧 start(int) 调用方保留兼容。
+     */
+    public void start(NeuronConfig config) {
+        StartupValidator.validateResolved(config);
+        AiosPaths.configure(config);
+        AuthManager.configure(config);
+        runtimeProfile = config.profile();
+        loadedConfig = config;
+        SqliteConnectionFactory controlPlaneDatabase = new SqliteConnectionFactory(
+                SqliteDatabaseConfig.from(config));
+        controlPlaneSchemaVersion = new SqliteMigrationRunner(controlPlaneDatabase,
+                ControlPlaneMigrations.all())
+                .migrate().latestVersion();
+        // All profiles own the injected control-plane application services so
+        // the default local console can use /api/v1.  Only experimental wires
+        // the legacy WorkflowEngine compatibility implementation; local,
+        // test and team retain a null workflow port and therefore cannot
+        // revive the old DAG side-effect path.
+        controlPlaneComposition = ControlPlaneGatewayComposition.create(
+                controlPlaneDatabase,
+                runtimeProfile == RuntimeProfile.EXPERIMENTAL
+                        ? LegacyWorkflowEngineGateway.instance() : null,
+                java.time.Clock.systemUTC(),
+                java.util.Map.of(),
+                config.heartbeatWindow());
+        // Migrate the one exact MemoryManager agent-scoped entry at the
+        // composition boundary.  The old provider is only the injected body
+        // connector; missing canonical context never falls back to it.
+        controlPlaneComposition.mountLegacyMemoryManagerEntry(
+                MemoryManager.getInstance().currentProvider(), java.time.Clock.systemUTC());
+        // Migrate the one exact VersionedMemoryStore-backed recall entry as
+        // well.  The runtime will use canonical metadata/Evidence only and
+        // will not fall back to the process-local VMS when scope is absent.
+        controlPlaneComposition.mountLegacyVersionedMemoryStoreRecallEntry();
+        // The A2A HTTP route is only a transport boundary. Mount the
+        // composition-owned structured message service explicitly so action
+        // messages are persisted and authorized before any legacy projection;
+        // an unmounted boundary remains fail-closed.
+        controlPlaneComposition.mountStructuredA2aIngress();
+        System.out.print(StartupValidator.diagnostics(config));
+        startValidated(config.bindAddress(), config.port());
+        startExecutorHealthMonitor(config.heartbeatWindow());
+    }
+
+    /**
+     * Periodically evaluates persisted heartbeat facts.  The monitor only
+     * performs the durable health/Incident transition; it never starts an
+     * adapter, reuses a lease, or resumes a Run.  The interval is derived
+     * from the already validated immutable config and uses a daemon thread so
+     * a failed startup cannot keep the JVM alive.
+     */
+    private void startExecutorHealthMonitor(
+            com.ouisani.aios.core.controlplane.domain.health.HeartbeatWindow heartbeatWindow) {
+        stopExecutorHealthMonitor();
+        long suspectMillis = Math.max(1L, heartbeatWindow.suspectAfter().toMillis());
+        long intervalMillis = Math.max(250L, Math.min(10_000L, suspectMillis / 3L));
+        executorHealthMonitor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+                runnable -> {
+                    Thread thread = new Thread(runnable, "aios-executor-health-monitor");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        executorHealthMonitor.scheduleWithFixedDelay(() -> {
+            ControlPlaneGatewayComposition composition = controlPlaneComposition;
+            if (composition == null) return;
+            try {
+                composition.executorHealth().evaluateMissing();
+            } catch (RuntimeException failure) {
+                log.warn("[ExecutorHealth] monitor tick failed: {}", failure.getMessage());
+            }
+        }, intervalMillis, intervalMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    private void stopExecutorHealthMonitor() {
+        java.util.concurrent.ScheduledExecutorService monitor = executorHealthMonitor;
+        executorHealthMonitor = null;
+        if (monitor != null) monitor.shutdownNow();
+    }
+
+    private void startValidated(String bindAddress, int port) {
         app = Javalin.create(config -> {
             config.jetty.modifyServer(server -> {
                 QueuedThreadPool threadPool = (QueuedThreadPool) server.getThreadPool();
@@ -122,11 +233,16 @@ public class SyscallServer {
             // Static file hosting for web dashboard HTML
             config.staticFiles.add("src/main/resources/web", io.javalin.http.staticfiles.Location.EXTERNAL);
 
-            // 全局 CORS 配置 — 确保浏览器跨域请求正常
+            // CORS 只允许已知的本地 UI origins；禁止 allow-all 与凭据混用。
             config.bundledPlugins.enableCors(cors -> {
                 cors.addRule(it -> {
-                    it.anyHost();
-                    it.allowCredentials = false;
+                    it.allowHost(
+                            "http://localhost:5173",
+                            "http://127.0.0.1:5173",
+                            "http://localhost:4173",
+                            "http://127.0.0.1:4173"
+                    );
+                    it.allowCredentials = true;
                 });
             });
         });
@@ -146,35 +262,30 @@ public class SyscallServer {
                 return;
             }
 
-            // Check Authorization header
-            String authHeader = ctx.header("Authorization");
-            String token = authManager.extractFromHeader(authHeader);
-
-            // Fallback: check query parameter (for easy curl testing)
-            if (token == null) {
-                token = authManager.extractFromQuery(ctx.queryParam("token"));
+            // Session bootstrap performs its own loopback/team credential check.
+            if ("/api/auth/session".equals(path)) {
+                CorsSupport.apply(ctx);
+                return;
             }
 
-            // Verify token
-            if (!authManager.verifyToken(token)) {
-                log.warn("[API Gateway] 连接被拒绝: 缺少或无效的安全 Token。path={}", path);
-                System.out.printf("  🚫 [API Gateway] 连接被拒绝: 缺少或无效的安全 Token。path=%s%n", path);
-                ctx.header("Access-Control-Allow-Origin", "*");
-                ctx.status(401).result("未授权访问 AIOS 内核");
+            if (!authManager.verifyContext(ctx)) {
+                log.warn("[API Gateway] 连接被拒绝: 缺少或无效的会话。path={}", path);
+                System.out.printf("  🚫 [API Gateway] 连接被拒绝: 缺少或无效的会话。path=%s%n", path);
+                ctx.status(401).json(Map.of(
+                        "code", "SESSION_INVALID",
+                        "message", "会话失效",
+                        "retryable", false
+                ));
+                return;
             }
-
-            // 为所有通过认证的请求添加 CORS 头
-            ctx.header("Access-Control-Allow-Origin", "*");
         });
 
         // ── WebSocket Monitor: real-time system metrics for dashboard ──
         app.ws("/ws/monitor", ws -> {
             ws.onConnect(ctx -> {
-                // Auth check for WebSocket: verify token from query param
-                String token = ctx.queryParam("token");
-                if (!authManager.verifyToken(token)) {
-                    log.warn("[API Gateway] WebSocket /ws/monitor 被拒绝: 无效 Token");
-                    System.out.println("  🚫 [API Gateway] WebSocket /ws/monitor 被拒绝: 无效 Token");
+                if (!authManager.verifyWebSocket(ctx)) {
+                    log.warn("[API Gateway] WebSocket /ws/monitor 被拒绝: 会话无效");
+                    System.out.println("  🚫 [API Gateway] WebSocket /ws/monitor 被拒绝: 会话无效");
                     ctx.session.close();
                     return;
                 }
@@ -198,9 +309,12 @@ public class SyscallServer {
             });
         });
 
-        app.post("/syscall/spawn", this::handleSpawn);
+        if (runtimeProfile == RuntimeProfile.EXPERIMENTAL) {
+            app.post("/syscall/spawn", this::handleSpawn);
+        }
 
         // Generic syscall execution endpoint for dashboard CLI
+        if (runtimeProfile == RuntimeProfile.EXPERIMENTAL) {
         app.post("/syscall/exec", ctx -> {
             ctx.contentType("application/json");
             try {
@@ -226,6 +340,11 @@ public class SyscallServer {
         // ════════════════════════════════════════════════════════════
         //  Snapshot / Live Migration Endpoints
         // ════════════════════════════════════════════════════════════
+        // These endpoints freeze/serialize and restore execution state. They
+        // are not part of local/test/team default assembly; only the explicit
+        // experimental profile can install them.
+        if (DefaultProductProfile.integrationEnabled(runtimeProfile,
+                DefaultProductProfile.Integration.SNAPSHOT)) {
 
         // 创建进程快照（冻结 + 序列化）
         app.post("/snapshot/create", ctx -> {
@@ -356,6 +475,7 @@ public class SyscallServer {
 
         // ── Migration WebSocket: 双向流式迁移通道 (extracted → MigrationRoutes) ──
         MigrationRoutes.attachTo(app, scheduler);
+        }
 
         app.sse("/kernel/stream", client -> {
             client.keepAlive();
@@ -363,13 +483,13 @@ public class SyscallServer {
             client.sendEvent("connected", "{\"status\":\"ok\",\"message\":\"AIOS 内核流已激活\"}");
         });
 
+        if (DefaultProductProfile.integrationEnabled(runtimeProfile,
+                DefaultProductProfile.Integration.REMOTE)) {
         app.ws("/ws/dev/{nodeName}", ws -> {
             ws.onConnect(ctx -> {
-                // Auth check for WebSocket
-                String token = ctx.queryParam("token");
-                if (!authManager.verifyToken(token)) {
-                    log.warn("[API Gateway] WebSocket /ws/dev 被拒绝: 无效 Token");
-                    System.out.println("  🚫 [API Gateway] WebSocket /ws/dev 被拒绝: 无效 Token");
+                if (!authManager.verifyWebSocket(ctx)) {
+                    log.warn("[API Gateway] WebSocket /ws/dev 被拒绝: 会话无效");
+                    System.out.println("  🚫 [API Gateway] WebSocket /ws/dev 被拒绝: 会话无效");
                     ctx.session.close();
                     return;
                 }
@@ -424,13 +544,20 @@ public class SyscallServer {
                 }
             });
         });
+        }
+        }
 
         // ── Remote Device WebSocket: dynamic mount/unmount into /dev/remote/ (extracted → RemoteDeviceRoutes) ──
-        RemoteDeviceRoutes.attachTo(app, remoteDevices);
+        if (DefaultProductProfile.integrationEnabled(runtimeProfile,
+                DefaultProductProfile.Integration.REMOTE)) {
+            RemoteDeviceRoutes.attachTo(app, remoteDevices);
+        }
 
         // ════════════════════════════════════════════════════════════
         //  Semantic Display Server: /ws/display (render push)
         // ════════════════════════════════════════════════════════════
+        if (DefaultProductProfile.integrationEnabled(runtimeProfile,
+                DefaultProductProfile.Integration.BROWSER)) {
 
         // Subscribe to ui_render events and forward to all connected display clients
         Set<io.javalin.websocket.WsContext> displayClients = ConcurrentHashMap.newKeySet();
@@ -446,9 +573,8 @@ public class SyscallServer {
 
         app.ws("/ws/display", ws -> {
             ws.onConnect(ctx -> {
-                String token = ctx.queryParam("token");
-                if (!authManager.verifyToken(token)) {
-                    log.warn("[Display Server] WebSocket /ws/display 被拒绝: 无效 Token");
+                if (!authManager.verifyWebSocket(ctx)) {
+                    log.warn("[Display Server] WebSocket /ws/display 被拒绝: 会话无效");
                     ctx.session.close();
                     return;
                 }
@@ -484,9 +610,8 @@ public class SyscallServer {
 
         app.ws("/ws/gui/action", ws -> {
             ws.onConnect(ctx -> {
-                String token = ctx.queryParam("token");
-                if (!authManager.verifyToken(token)) {
-                    log.warn("[Display Server] WebSocket /ws/gui/action 被拒绝: 无效 Token");
+                if (!authManager.verifyWebSocket(ctx)) {
+                    log.warn("[Display Server] WebSocket /ws/gui/action 被拒绝: 会话无效");
                     ctx.session.close();
                     return;
                 }
@@ -517,7 +642,10 @@ public class SyscallServer {
                 log.warn("[Display Server] 操作 WebSocket 错误");
             });
         });
+        }
 
+        if (DefaultProductProfile.integrationEnabled(runtimeProfile,
+                DefaultProductProfile.Integration.MCP)) {
         app.sse("/mcp/sse", client -> {
             client.keepAlive();
             String sessionId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
@@ -571,8 +699,21 @@ public class SyscallServer {
                 ctx.result("{\"error\":\"内部 MCP 错误\"}");
             }
         });
+        }
 
         // ── Kernel Status API — 前端状态栏轮询 ──
+        app.get("/api/health", ctx -> {
+            ctx.contentType("application/json");
+            Map<String, Object> health = new LinkedHashMap<>();
+            health.put("status", "ok");
+            health.put("profile", runtimeProfile.value());
+            health.put("javaMajorVersion", loadedConfig == null ? Runtime.version().feature()
+                    : loadedConfig.javaMajorVersion());
+            health.put("databaseSchemaVersion", controlPlaneSchemaVersion);
+            health.put("databaseVersion", NeuronConfig.DATABASE_VERSION);
+            ctx.result(objectMapper.writeValueAsString(health));
+        });
+
         app.get("/api/kernel/status", ctx -> {
             ctx.contentType("application/json");
             try {
@@ -647,7 +788,15 @@ public class SyscallServer {
         });
 
         // ── App Gateway: bridge external UIs to application stdin/stdout ──
-        AppGateway.attachTo(app);
+        AppGateway.attachTo(app, runtimeProfile,
+                controlPlaneComposition == null ? null : controlPlaneComposition.workflows(),
+                null,
+                controlPlaneComposition == null ? null : controlPlaneComposition.runControls(),
+                controlPlaneComposition == null ? null : controlPlaneComposition.approvals(),
+                controlPlaneComposition);
+
+        // Bridge slf4j-simple/stdout/stderr into the authenticated system stream.
+        BackendLogBridge.install();
 
         // ── System Stream: 全局系统状态监控 WebSocket (extracted → SystemStreamRoutes) ──
         SystemStreamRoutes.attachTo(app, systemStreamClients, systemStreamSubscriptions);
@@ -672,31 +821,79 @@ public class SyscallServer {
         }
 
         // ── Template Manager: inject BaseAgent.py into VFS ──
-        com.ouisani.aios.user.apps.omnifactory.TemplateManager.initTemplates();
+        if (runtimeProfile == RuntimeProfile.EXPERIMENTAL) {
+            com.ouisani.aios.user.apps.omnifactory.TemplateManager.initTemplates();
+        } else {
+            log.info("[Kernel] TemplateManager 未装配：profile={} 默认不写入 VFS", runtimeProfile.value());
+        }
 
         // ── Tool Registry: register all builtin tools (Claude Code capability) ──
-        com.ouisani.aios.core.tool.ToolRegistry.registerBuiltinTools();
+        com.ouisani.aios.core.tool.ToolRegistry.registerBuiltinTools(runtimeProfile);
 
-        app.start(port);
+        // Local Alpha adapters are explicit composition bindings.  The HTTP
+        // reference endpoint is opt-in through NeuronConfig and resolves only
+        // the named SecretRef at I/O time; no URL token or global adapter lookup
+        // is introduced by this startup path.
+        if (runtimeProfile == RuntimeProfile.LOCAL || runtimeProfile == RuntimeProfile.TEST) {
+            LocalAdapterComposition.mount(controlPlaneComposition, loadedConfig, toolSdk,
+                    ref -> {
+                        String value = System.getenv(ref.key());
+                        return value == null ? "" : value;
+                    });
+            // The independent Java/Python Executor SDKs talk to the actual
+            // local control plane through this one versioned operation
+            // boundary.  It is attached only after the local composition is
+            // fixed and never creates a global adapter lookup or execution
+            // bypass.
+            AgentAdapterV1Routes.attachTo(app, controlPlaneComposition);
+        }
+
+        app.get("/api/v1/system/adapter-handshake", ctx -> {
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("schemaVersion", "1.0");
+            response.put("observedAt", java.time.Instant.now().toString());
+            Map<String, Object> adapters = new LinkedHashMap<>();
+            controlPlaneComposition.adapterHandshakes(java.time.Instant.now()).forEach((id, value) ->
+                    adapters.put(id.value(), Map.of(
+                            "executorId", value.executorId().value(),
+                            "adapterType", value.adapterType(),
+                            "protocolVersion", value.protocolVersion(),
+                            "governanceLevel", value.governanceLevel(),
+                            "healthState", value.healthState(),
+                            "healthMessage", value.healthMessage())));
+            response.put("adapters", adapters);
+            ctx.contentType("application/json");
+            try {
+                ctx.result(objectMapper.writeValueAsString(response));
+            } catch (Exception failure) {
+                ctx.status(500).result("{\"code\":\"ADAPTER_HANDSHAKE_SERIALIZATION_FAILED\"}");
+            }
+        });
+
+        app.start(bindAddress, port);
 
         System.out.println();
         System.out.println("  ╔══════════════════════════════════════════════════════════╗");
         System.out.printf("  ║     ⚡ [Syscall Gateway] 正在监听端口 %-4d         ║%n", port);
         System.out.println("  ║           使用 Java 21 Virtual Threads                  ║");
         System.out.println("  ║                                                          ║");
-        System.out.println("  ║   POST /syscall/spawn   → Agent 生成端点                  ║");
         System.out.println("  ║   SSE  /kernel/stream   → 实时内核事件总线                ║");
         System.out.println("  ║   WS   /ws/monitor      → Dashboard 指标 WebSocket        ║");
-        System.out.println("  ║   WS   /ws/dev/{name}   → 全双工 VFS 桥接                ║");
-        System.out.println("  ║   WS   /ws/remote/{id}  → 远程设备自动挂载               ║");
-        System.out.println("  ║   SSE  /mcp/sse         → MCP 协议 SSE 通道              ║");
-        System.out.println("  ║   POST /mcp/message     → MCP JSON-RPC 消息端点          ║");
-        System.out.println("  ║   WS   /api/app/{name}/stream → App 标准输入/输出网关    ║");
-        System.out.println("  ║   POST /snapshot/create → 冻结 Agent (checkpoint)        ║");
-        System.out.println("  ║   POST /snapshot/restore→ 从快照恢复 Agent               ║");
-        System.out.println("  ║   POST /migration/checkpoint → 准备热迁移                ║");
-        System.out.println("  ║   POST /migration/restore    → 接收迁移的 Agent          ║");
-        System.out.println("  ║   WS   /ws/migration    → 热迁移 WebSocket               ║");
+        if (runtimeProfile == RuntimeProfile.EXPERIMENTAL) {
+            System.out.println("  ║   POST /syscall/spawn   → Agent 生成端点                  ║");
+            System.out.println("  ║   WS   /ws/dev/{name}   → 全双工 VFS 桥接                ║");
+            System.out.println("  ║   WS   /ws/remote/{id}  → 远程设备自动挂载               ║");
+            System.out.println("  ║   SSE  /mcp/sse         → MCP 协议 SSE 通道              ║");
+            System.out.println("  ║   POST /mcp/message     → MCP JSON-RPC 消息端点          ║");
+            System.out.println("  ║   WS   /api/app/{name}/stream → App 标准输入/输出网关    ║");
+            System.out.println("  ║   POST /snapshot/create → 冻结 Agent (checkpoint)        ║");
+            System.out.println("  ║   POST /snapshot/restore→ 从快照恢复 Agent               ║");
+            System.out.println("  ║   POST /migration/checkpoint → 准备热迁移                ║");
+            System.out.println("  ║   POST /migration/restore    → 接收迁移的 Agent          ║");
+            System.out.println("  ║   WS   /ws/migration    → 热迁移 WebSocket               ║");
+        } else {
+            System.out.println("  ║   local/test/team：实验、远程、MCP、快照路由未装配         ║");
+        }
         System.out.println("  ╚══════════════════════════════════════════════════════════╝");
         System.out.println();
 
@@ -802,8 +999,12 @@ public class SyscallServer {
     }
 
     public void stop() {
+        stopExecutorHealthMonitor();
         if (app != null) {
             app.stop();
+            if (controlPlaneComposition != null) {
+                controlPlaneComposition.closeAdapters();
+            }
             log.info("[Syscall Gateway] 服务器已停止");
         }
     }

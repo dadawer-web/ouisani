@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "1.0",
+  "messageType": "events.response",
+  "payload": {
+    "requestId": "req-events-001",
+    "executorId": "executor-reference",
+    "organizationId": "org-alpha",
+    "runId": "run-alpha",
+    "events": [
+      {
+        "schemaVersion": "1.0",
+        "eventId": "event-alpha-001",
+        "type": "agent.adapter.event",
+        "sequence": 1,
+        "timestamp": "2026-08-29T00:00:02Z",
+        "traceId": "trace-alpha-001",
+        "organizationId": "org-alpha",
+        "executorId": "executor-reference",
+        "agentProfileId": "profile-alpha",
+        "agentInstanceId": "instance-alpha",
+        "resourceSpaceId": "space-alpha",
+        "runId": "run-alpha",
+        "nodeId": "node-alpha",
+        "nodeRunId": "node-run-alpha",
+        "payload": {
+          "kind": "STARTED",
+          "state": "RUNNING",
+          "message": "started"
+        }
+      }
+    ],
+    "nextCursor": { "sequence": 1, "token": "cursor-v1-1" },
+    "traceId": "trace-alpha-001"
+  }
+}

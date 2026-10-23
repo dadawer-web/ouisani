@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "1.0",
+  "eventId": "event-run-progress-1",
+  "type": "RUN_PROGRESS",
+  "sequence": 7,
+  "timestamp": "2026-01-01T00:00:07Z",
+  "traceId": "trace-run-1",
+  "organizationId": "org-1",
+  "resourceSpaceId": "space-1",
+  "missionId": "mission-1",
+  "runId": "run-1",
+  "nodeId": "node-1",
+  "payload": {
+    "kind": "PROGRESS",
+    "fields": {
+      "state": "RUNNING",
+      "message": "structured progress"
+    }
+  }
+}

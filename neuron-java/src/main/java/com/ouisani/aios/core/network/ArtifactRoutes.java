@@ -41,7 +41,7 @@ public final class ArtifactRoutes {
         app.get("/api/artifacts/{workflowId}", ctx -> {
             String workflowId = ctx.pathParam("workflowId");
             Path factoryDir = factoryDir(workflowId);
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.contentType("application/json");
 
             if (!Files.isDirectory(factoryDir)) {
@@ -89,7 +89,7 @@ public final class ArtifactRoutes {
         app.get("/api/artifacts/{workflowId}/file", ctx -> {
             String workflowId = ctx.pathParam("workflowId");
             String name = ctx.queryParam("name");
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
 
             if (name == null || name.isBlank()) {
                 ctx.status(400);
@@ -154,7 +154,7 @@ public final class ArtifactRoutes {
     }
 
     private static void corsOptions(io.javalin.http.Context ctx) {
-        ctx.header("Access-Control-Allow-Origin", "*");
+        CorsSupport.apply(ctx);
         ctx.header("Access-Control-Allow-Methods", "GET, OPTIONS");
         ctx.header("Access-Control-Allow-Headers", "Content-Type");
         ctx.result("");

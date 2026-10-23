@@ -42,9 +42,8 @@ final class VfsBridgeRoutes {
     static void attachTo(Javalin app) {
         // POST /api/vfs/upload — 上传 ZIP 文件并解压到 VFS workspace
         app.post("/api/vfs/upload", ctx -> {
-            String token = ctx.queryParam("token");
-            if (!AuthManager.instance().verifyToken(token)) {
-                ctx.status(401).result("{\"error\":\"Unauthorized\"}");
+            if (!AuthManager.instance().verifyContext(ctx)) {
+                ctx.status(401).json(java.util.Map.of("code", "SESSION_INVALID", "message", "会话失效"));
                 return;
             }
 
@@ -106,7 +105,7 @@ final class VfsBridgeRoutes {
 
         // OPTIONS for CORS
         app.options("/api/vfs/upload", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
@@ -114,9 +113,8 @@ final class VfsBridgeRoutes {
 
         // GET /api/vfs/read — 读取 VFS 文件内容
         app.get("/api/vfs/read", ctx -> {
-            String token = ctx.queryParam("token");
-            if (!AuthManager.instance().verifyToken(token)) {
-                ctx.status(401).result("{\"error\":\"Unauthorized\"}");
+            if (!AuthManager.instance().verifyContext(ctx)) {
+                ctx.status(401).json(java.util.Map.of("code", "SESSION_INVALID", "message", "会话失效"));
                 return;
             }
             String path = ctx.queryParam("path");
@@ -135,9 +133,8 @@ final class VfsBridgeRoutes {
 
         // GET /api/vfs/list — 列出 VFS 目录下的文件
         app.get("/api/vfs/list", ctx -> {
-            String token = ctx.queryParam("token");
-            if (!AuthManager.instance().verifyToken(token)) {
-                ctx.status(401).result("{\"error\":\"Unauthorized\"}");
+            if (!AuthManager.instance().verifyContext(ctx)) {
+                ctx.status(401).json(java.util.Map.of("code", "SESSION_INVALID", "message", "会话失效"));
                 return;
             }
             String path = ctx.queryParam("path");
@@ -158,9 +155,8 @@ final class VfsBridgeRoutes {
 
         // GET /api/vfs/download — 下载 VFS 文件
         app.get("/api/vfs/download", ctx -> {
-            String token = ctx.queryParam("token");
-            if (!AuthManager.instance().verifyToken(token)) {
-                ctx.status(401).result("{\"error\":\"Unauthorized\"}");
+            if (!AuthManager.instance().verifyContext(ctx)) {
+                ctx.status(401).json(java.util.Map.of("code", "SESSION_INVALID", "message", "会话失效"));
                 return;
             }
             String path = ctx.queryParam("path");
@@ -181,9 +177,8 @@ final class VfsBridgeRoutes {
 
         // POST /api/vfs/write — 写入 VFS 文件
         app.post("/api/vfs/write", ctx -> {
-            String token = ctx.queryParam("token");
-            if (!AuthManager.instance().verifyToken(token)) {
-                ctx.status(401).result("{\"error\":\"Unauthorized\"}");
+            if (!AuthManager.instance().verifyContext(ctx)) {
+                ctx.status(401).json(java.util.Map.of("code", "SESSION_INVALID", "message", "会话失效"));
                 return;
             }
             String body = ctx.body();
@@ -232,7 +227,7 @@ final class VfsBridgeRoutes {
         });
 
         app.options("/api/vfs/write", ctx -> {
-            ctx.header("Access-Control-Allow-Origin", "*");
+            CorsSupport.apply(ctx);
             ctx.header("Access-Control-Allow-Methods", "POST, OPTIONS");
             ctx.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             ctx.result("");
