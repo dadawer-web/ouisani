@@ -23,6 +23,13 @@ LABEL maintainer="AIOS Team"
 LABEL description="AIOS — Universal AI Operating System Kernel"
 LABEL version="0.1.0"
 
+# The healthcheck is part of the release contract; the JRE image does not
+# ship curl, so install only the small runtime probe and certificates.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --home-dir /opt/aios --shell /usr/sbin/nologin aios
+
 # Create app directory
 WORKDIR /opt/aios
 
@@ -32,19 +39,26 @@ COPY --from=builder /build/target/aios.jar /opt/aios/aios-java.jar
 # Copy web dashboard resources
 COPY --from=builder /build/src/main/resources/web /opt/aios/web
 
-# Copy Python SDK
-COPY ../aios-sdk-python/aios.py /opt/aios/sdk/aios.py
-
 # Expose Javalin Dashboard & Gateway port
 EXPOSE 8080
 
-# Environment variables (override at runtime)
+# Safe container defaults.  A non-loopback container bind is permitted only
+# with the team/token profile; the secret and formal identity must be supplied
+# by the operator/secret manager and are never baked into this image.
+ENV AIOS_PROFILE=team
+ENV AIOS_BIND_ADDRESS=0.0.0.0
+ENV AIOS_AUTH_MODE=token
 ENV AIOS_PORT=8080
+ENV AIOS_DATA_ROOT=/opt/aios/data
 ENV JAVA_OPTS=""
+
+RUN mkdir -p /opt/aios/data \
+    && chown -R aios:aios /opt/aios
+USER aios
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -f http://localhost:8080/ || exit 1
 
 # Launch AIOS Kernel
-ENTRYPOINT ["sh", "-c", "java ${JAVA_OPTS} -cp /opt/aios/aios-java.jar com.ouisani.aios.user.cli.AiosShell"]
+ENTRYPOINT ["sh", "-c", "exec java ${JAVA_OPTS} -jar /opt/aios/aios-java.jar --profile=${AIOS_PROFILE} --auth-mode=${AIOS_AUTH_MODE} --port=${AIOS_PORT} --bind-address=${AIOS_BIND_ADDRESS} --data-root=${AIOS_DATA_ROOT}"]

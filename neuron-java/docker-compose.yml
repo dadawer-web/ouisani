@@ -3,36 +3,27 @@
 # ║  Universal AI Operating System                              ║
 # ╚══════════════════════════════════════════════════════════════╝
 
-version: "3.9"
-
 services:
   aios-kernel:
+    image: neuron-local-alpha:0.1.0
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: aios-kernel
+    container_name: neuron-local-alpha
     ports:
       - "8080:8080"
     volumes:
-      # Mount Docker socket for Docker-in-Docker sandbox execution
-      # This allows AIOS's DockerSandboxProvider to spawn sibling containers
-      - /var/run/docker.sock:/var/run/docker.sock
-      # Persist AIOS workspace across restarts
-      - aios-workspace:/opt/aios/workspace
+      - aios-local-data:/opt/aios/data
     environment:
-      # LLM Configuration (override with your own keys)
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com}
-      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
-      # Fallback LLM
-      - FALLBACK_API_KEY=${FALLBACK_API_KEY:-}
-      - FALLBACK_BASE_URL=${FALLBACK_BASE_URL:-}
-      - FALLBACK_MODEL=${FALLBACK_MODEL:-}
-      # AIOS Gateway Auth
-      - AIOS_GATEWAY_SECRET=${AIOS_GATEWAY_SECRET:-AIOS-SUPER-SECRET-KEY}
-      # JVM tuning
-      - JAVA_OPTS=-Xms256m -Xmx512m
-    restart: unless-stopped
+      AIOS_PROFILE: ${AIOS_PROFILE:-team}
+      AIOS_BIND_ADDRESS: ${AIOS_BIND_ADDRESS:-0.0.0.0}
+      AIOS_AUTH_MODE: token
+      AIOS_FORMAL_IDENTITY: ${AIOS_FORMAL_IDENTITY:?AIOS_FORMAL_IDENTITY must be provided}
+      AIOS_GATEWAY_SECRET: ${AIOS_GATEWAY_SECRET:?AIOS_GATEWAY_SECRET must be provided}
+      AIOS_DATA_ROOT: /opt/aios/data
+      AIOS_PORT: 8080
+      JAVA_OPTS: -Xms256m -Xmx512m
+    restart: "no"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/"]
       interval: 30s
@@ -40,31 +31,6 @@ services:
       start_period: 20s
       retries: 3
 
-  # ── Security_Auditor 物理隔离舱 (HackingTool 185+ 渗透测试工具) ──
-  aios_hackingtool:
-    image: z4nzu/hackingtool:latest
-    container_name: aios_hackingtool
-    networks:
-      - restricted_bridge
-    # 切断公网 — 仅允许访问测试网络中的目标应用
-    # 不暴露任何端口到宿主机
-    volumes:
-      # 共享扫描报告到 AIOS 内核 VFS
-      - aios-security-reports:/reports
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "which", "nmap"]
-      interval: 60s
-      timeout: 10s
-      retries: 3
-
 volumes:
-  aios-workspace:
+  aios-local-data:
     driver: local
-  aios-security-reports:
-    driver: local
-
-networks:
-  restricted_bridge:
-    driver: bridge
-    internal: true

@@ -1,0 +1,93 @@
+name: neuron-ci
+
+"on":
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: neuron-workflow-ui
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up supported Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+          cache: npm
+          cache-dependency-path: neuron-workflow-ui/package-lock.json
+
+      - name: Validate Node and npm gate
+        run: npm run ci:toolchain
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Check fake backend configuration
+        run: node scripts/fake-backend.mjs --check
+
+      - name: Type check
+        run: npm run check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm run test:run
+
+      - name: Production build
+        run: npm run build
+
+  backend:
+    name: Backend core gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up supported Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Validate Java 21 toolchain
+        shell: bash
+        run: |
+          java -version
+          mvn -version
+          test "$(java -version 2>&1 | sed -n 's/.*version "\([0-9]*\)\..*/\1/p')" = "21"
+          test "$(mvn -version | sed -n 's/Java version: \([0-9]*\).*/\1/p')" = "21"
+
+      - name: Compile and run full test suite
+        run: mvn -B test
+
+  python-sdk:
+    name: Python SDK checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aios-sdk-python
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run SDK unit tests and diagnostics
+        run: |
+          python3 -m unittest discover -s tests -t .
+          python3 -m tools.neuron_adapter_diagnose --mode fake

@@ -17,6 +17,11 @@
 
     <dependencies>
         <dependency>
+            <groupId>com.ouisani</groupId>
+            <artifactId>neuron-executor-sdk-java</artifactId>
+            <version>1.0.0</version>
+        </dependency>
+        <dependency>
             <groupId>com.google.code.gson</groupId>
             <artifactId>gson</artifactId>
             <version>2.12.1</version>
@@ -70,6 +75,11 @@
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
             <version>2.18.0</version>
+        </dependency>
+        <dependency>
+            <groupId>org.xerial</groupId>
+            <artifactId>sqlite-jdbc</artifactId>
+            <version>3.53.2.1</version>
         </dependency>
 
         <!-- ── DJL (Deep Java Library)：本地 ONNX embedding 推理 ── -->
@@ -149,6 +159,12 @@
                 <version>3.5.2</version>
                 <configuration>
                     <argLine>--add-modules java.net.http,jdk.httpserver --add-opens com.ouisani.aios/com.ouisani.aios.core.cache=ALL-UNNAMED -XX:+EnableDynamicAgentLoading</argLine>
+                    <!-- Benchmarks and provider evaluations are explicit lanes;
+                         they must not change the ordinary product gate. -->
+                    <excludes>
+                        <exclude>**/ContentionRedTeamTest.java</exclude>
+                        <exclude>**/ScalabilityBenchmarkTest.java</exclude>
+                    </excludes>
                 </configuration>
             </plugin>
             <plugin>
@@ -185,4 +201,52 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- Run benchmark-only assertions without weakening their thresholds. -->
+        <profile>
+            <id>benchmarks</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <includes>
+                                <include>**/ContentionRedTeamTest.java</include>
+                                <include>**/ScalabilityBenchmarkTest.java</include>
+                            </includes>
+                            <excludes>
+                                <exclude>__benchmark_profile_override_never_matches__</exclude>
+                            </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!-- Explicit opt-in only: never make the normal test lifecycle wait for a soak. -->
+        <profile>
+            <id>p3-09-soak</id>
+            <properties>
+                <p3.09.mode>soak</p3.09.mode>
+                <p3.09.duration.seconds>86400</p3.09.duration.seconds>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <argLine>--add-modules java.net.http,jdk.httpserver --add-opens com.ouisani.aios/com.ouisani.aios.core.cache=ALL-UNNAMED -XX:+EnableDynamicAgentLoading -Djava.io.tmpdir=${java.io.tmpdir} -Duser.timezone=${user.timezone}</argLine>
+                            <systemPropertyVariables>
+                                <p3.09.mode>${p3.09.mode}</p3.09.mode>
+                                <p3.09.duration.seconds>${p3.09.duration.seconds}</p3.09.duration.seconds>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

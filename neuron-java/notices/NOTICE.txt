@@ -1,0 +1,6 @@
+Neuron Local Alpha release notices
+
+This directory contains the notices shipped with the local release. Third-party
+dependency notices remain governed by their respective Maven and npm lockfiles.
+No user data, credentials, model output, research corpus, or runtime database is
+part of a release directory.

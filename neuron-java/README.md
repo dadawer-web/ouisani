@@ -96,6 +96,18 @@ mvn clean package
 java --add-modules java.net.http -jar target/aios.jar
 ```
 
+默认使用安全的 `DEFAULT` 权限模式。若仅在受控的本地测试环境中需要关闭工具审批，
+可在启动前显式设置 `AIOS_PERMISSION_MODE=bypassPermissions`（或 JVM 参数
+`-Daios.permission.mode=bypassPermissions`）：
+
+```powershell
+$env:AIOS_PERMISSION_MODE = "bypassPermissions"
+java --add-modules java.net.http -jar target/aios.jar
+```
+
+该模式会自动放行普通工具调用并跳过安全提示，但跨租户隔离、工作流身份、操作摘要和
+参数校验等硬性边界仍然生效。关闭当前终端或重新设置为 `default` 即可恢复默认审批。
+
 启动后进入 AiosShell 交互式终端:
 - **自然语言模式**: 直接输入意图，E_CORE 模型路由到系统调用
 - **极客模式**: 以 `/` 开头直接执行 Syscall

@@ -1,0 +1,16 @@
+.git
+.gitignore
+.aios
+workspaces
+continuations.json
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.log
+target
+neuron-workflow-ui/node_modules
+neuron-workflow-ui/dist
+docs/research
+docs/papers
+data

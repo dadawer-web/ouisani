@@ -11,10 +11,9 @@
 # cross-node A2A federation (trace propagation, privilege inheritance,
 # depth-aware escalation, joint-decision, audit correlation).
 
-version: "3.8"
-
 services:
   neuron-node1:
+    image: neuron-local-alpha:0.1.0
     build: .
     container_name: neuron-node1
     ports:
@@ -24,17 +23,21 @@ services:
       - AIOS_NODE_ID=node1
       - AIOS_CLUSTER_ENABLED=true
       - AIOS_CLUSTER_PEERS=neuron-node2:8080,neuron-node3:8080
+      - AIOS_PROFILE=team
+      - AIOS_FORMAL_IDENTITY=${AIOS_FORMAL_IDENTITY:?set AIOS_FORMAL_IDENTITY}
+      - AIOS_GATEWAY_SECRET=${AIOS_GATEWAY_SECRET:?set AIOS_GATEWAY_SECRET}
       - JAVA_OPTS=
     networks:
       - neuron-cluster
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/health"]
       interval: 30s
       timeout: 5s
       start_period: 15s
       retries: 3
 
   neuron-node2:
+    image: neuron-local-alpha:0.1.0
     build: .
     container_name: neuron-node2
     ports:
@@ -44,19 +47,23 @@ services:
       - AIOS_NODE_ID=node2
       - AIOS_CLUSTER_ENABLED=true
       - AIOS_CLUSTER_PEERS=neuron-node1:8080,neuron-node3:8080
+      - AIOS_PROFILE=team
+      - AIOS_FORMAL_IDENTITY=${AIOS_FORMAL_IDENTITY:?set AIOS_FORMAL_IDENTITY}
+      - AIOS_GATEWAY_SECRET=${AIOS_GATEWAY_SECRET:?set AIOS_GATEWAY_SECRET}
       - JAVA_OPTS=
     networks:
       - neuron-cluster
     depends_on:
       - neuron-node1
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/health"]
       interval: 30s
       timeout: 5s
       start_period: 15s
       retries: 3
 
   neuron-node3:
+    image: neuron-local-alpha:0.1.0
     build: .
     container_name: neuron-node3
     ports:
@@ -66,6 +73,9 @@ services:
       - AIOS_NODE_ID=node3
       - AIOS_CLUSTER_ENABLED=true
       - AIOS_CLUSTER_PEERS=neuron-node1:8080,neuron-node2:8080
+      - AIOS_PROFILE=team
+      - AIOS_FORMAL_IDENTITY=${AIOS_FORMAL_IDENTITY:?set AIOS_FORMAL_IDENTITY}
+      - AIOS_GATEWAY_SECRET=${AIOS_GATEWAY_SECRET:?set AIOS_GATEWAY_SECRET}
       - JAVA_OPTS=
     networks:
       - neuron-cluster
@@ -73,7 +83,7 @@ services:
       - neuron-node1
       - neuron-node2
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/health"]
       interval: 30s
       timeout: 5s
       start_period: 15s
