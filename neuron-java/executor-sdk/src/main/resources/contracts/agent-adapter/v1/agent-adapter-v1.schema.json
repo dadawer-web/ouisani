@@ -1,0 +1,575 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://neuron.local/contracts/agent-adapter/v1/agent-adapter-v1.schema.json",
+  "title": "Neuron Agent Adapter Protocol v1",
+  "description": "Transport-neutral public contract for an Executor Agent Adapter. Unknown fields are forward-compatible and must be ignored by v1 readers.",
+  "type": "object",
+  "required": ["schemaVersion", "messageType", "payload"],
+  "properties": {
+    "schemaVersion": { "const": "1.0" },
+    "messageType": {
+      "type": "string",
+      "enum": [
+        "describe.request", "describe.response",
+        "health.request", "health.response",
+        "start.request", "start.response",
+        "events.request", "events.response",
+        "cancel.request", "cancel.response",
+        "checkpoint.request", "checkpoint.response",
+        "resume.request", "resume.response",
+        "result.request", "result.response"
+      ]
+    },
+    "payload": { "type": "object" }
+  },
+  "oneOf": [
+    { "properties": { "messageType": { "const": "describe.request" }, "payload": { "$ref": "#/$defs/describeRequest" } } },
+    { "properties": { "messageType": { "const": "describe.response" }, "payload": { "$ref": "#/$defs/describeResponse" } } },
+    { "properties": { "messageType": { "const": "health.request" }, "payload": { "$ref": "#/$defs/healthRequest" } } },
+    { "properties": { "messageType": { "const": "health.response" }, "payload": { "$ref": "#/$defs/healthResponse" } } },
+    { "properties": { "messageType": { "const": "start.request" }, "payload": { "$ref": "#/$defs/startRequest" } } },
+    { "properties": { "messageType": { "const": "start.response" }, "payload": { "$ref": "#/$defs/startResponse" } } },
+    { "properties": { "messageType": { "const": "events.request" }, "payload": { "$ref": "#/$defs/eventsRequest" } } },
+    { "properties": { "messageType": { "const": "events.response" }, "payload": { "$ref": "#/$defs/eventsResponse" } } },
+    { "properties": { "messageType": { "const": "cancel.request" }, "payload": { "$ref": "#/$defs/cancelRequest" } } },
+    { "properties": { "messageType": { "const": "cancel.response" }, "payload": { "$ref": "#/$defs/cancelResponse" } } },
+    { "properties": { "messageType": { "const": "checkpoint.request" }, "payload": { "$ref": "#/$defs/checkpointRequest" } } },
+    { "properties": { "messageType": { "const": "checkpoint.response" }, "payload": { "$ref": "#/$defs/operationResponse" } } },
+    { "properties": { "messageType": { "const": "resume.request" }, "payload": { "$ref": "#/$defs/resumeRequest" } } },
+    { "properties": { "messageType": { "const": "resume.response" }, "payload": { "$ref": "#/$defs/operationResponse" } } },
+    { "properties": { "messageType": { "const": "result.request" }, "payload": { "$ref": "#/$defs/resultRequest" } } },
+    { "properties": { "messageType": { "const": "result.response" }, "payload": { "$ref": "#/$defs/resultResponse" } } }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "schemaVersion": { "const": "1.0" },
+    "requestId": { "$ref": "#/$defs/id" },
+    "idempotencyKey": { "$ref": "#/$defs/id" },
+    "traceId": { "$ref": "#/$defs/id" },
+    "operationStatus": {
+      "type": "string",
+      "enum": ["ACCEPTED", "CONFIRMED", "ALREADY_DONE", "REJECTED", "CONFLICT", "NOT_FOUND"]
+    },
+    "runState": {
+      "type": "string",
+      "enum": ["STARTING", "RUNNING", "CANCELLING", "SUCCEEDED", "CANCELLED", "FAILED", "REJECTED"]
+    },
+    "healthState": {
+      "type": "string",
+      "enum": ["STARTING", "AVAILABLE", "DEGRADED", "OFFLINE", "QUARANTINED"]
+    },
+    "structuredError": {
+      "type": "object",
+      "required": ["code", "message", "retryable", "traceId"],
+      "properties": {
+        "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_.-]{1,127}$" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "retryable": { "type": "boolean" },
+        "traceId": { "$ref": "#/$defs/traceId" },
+        "details": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "maxLength": 512 }
+        }
+      }
+    },
+    "capability": {
+      "type": "object",
+      "required": ["capabilityId", "schemaVersion", "operations"],
+      "properties": {
+        "capabilityId": { "$ref": "#/$defs/id" },
+        "schemaVersion": { "$ref": "#/$defs/schemaVersion" },
+        "operations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "uniqueItems": true
+        },
+        "inputSchemaRef": { "$ref": "#/$defs/id" },
+        "outputSchemaRef": { "$ref": "#/$defs/id" }
+      }
+    },
+    "governance": {
+      "type": "object",
+      "description": "A declaration is not authoritative until the verification block is VERIFIED by the Neuron conformance verifier.",
+      "required": ["declaredLevel", "verificationStatus", "verificationMethod", "evidenceCodes", "evidenceRefs"],
+      "properties": {
+        "declaredLevel": {
+          "type": "string",
+          "enum": ["CONNECTED", "OBSERVED", "MANAGED", "GOVERNED", "RECOVERABLE"]
+        },
+        "verificationStatus": { "type": "string", "enum": ["UNVERIFIED", "VERIFIED"] },
+        "verificationMethod": { "type": "string", "enum": ["NONE", "NEURON_CONFORMANCE_V1"] },
+        "evidenceCodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "IDENTITY_BOUND", "EVENTS_OBSERVED", "RESULT_BOUND", "LEASE_ENFORCED",
+              "CANCEL_CONFIRMED", "ACTION_GATE", "ACTION_LEDGER", "AUDIT_EVIDENCE",
+              "CHECKPOINT_VERIFIED", "RESUME_REAUTHENTICATED"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/id" },
+          "uniqueItems": true
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "verificationStatus": { "const": "UNVERIFIED" },
+            "verificationMethod": { "const": "NONE" }
+          }
+        },
+        {
+          "properties": {
+            "verificationStatus": { "const": "VERIFIED" },
+            "verificationMethod": { "const": "NEURON_CONFORMANCE_V1" },
+            "evidenceRefs": { "minItems": 1 }
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "if": { "properties": { "declaredLevel": { "const": "MANAGED" } } },
+          "then": { "properties": { "evidenceCodes": { "contains": { "const": "LEASE_ENFORCED" } } } }
+        },
+        {
+          "if": { "properties": { "declaredLevel": { "const": "GOVERNED" } } },
+          "then": {
+            "properties": {
+              "evidenceCodes": {
+                "allOf": [
+                  { "contains": { "const": "ACTION_GATE" } },
+                  { "contains": { "const": "ACTION_LEDGER" } },
+                  { "contains": { "const": "AUDIT_EVIDENCE" } }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "declaredLevel": { "const": "RECOVERABLE" } } },
+          "then": {
+            "properties": {
+              "evidenceCodes": {
+                "allOf": [
+                  { "contains": { "const": "CHECKPOINT_VERIFIED" } },
+                  { "contains": { "const": "RESUME_REAUTHENTICATED" } }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "required": ["maxConcurrentRuns", "maxEventBatch", "maxBudgetMillis"],
+      "properties": {
+        "maxConcurrentRuns": { "type": "integer", "minimum": 1 },
+        "maxEventBatch": { "type": "integer", "minimum": 1 },
+        "maxBudgetMillis": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "operationSemantics": {
+      "type": "object",
+      "required": ["timeoutMillis", "retryMode", "maxAttempts", "backoffMillis", "idempotent"],
+      "properties": {
+        "timeoutMillis": { "type": "integer", "minimum": 1 },
+        "retryMode": { "type": "string", "enum": ["NEVER", "SAFE_ONLY", "BOUNDED"] },
+        "maxAttempts": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "backoffMillis": { "type": "integer", "minimum": 0 },
+        "idempotent": { "type": "boolean" },
+        "supportsCancellation": { "type": "boolean" },
+        "maxEventBatch": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "semantics": {
+      "type": "object",
+      "required": ["start", "events", "cancel", "checkpoint", "resume", "result", "health"],
+      "properties": {
+        "start": { "$ref": "#/$defs/operationSemantics" },
+        "events": { "$ref": "#/$defs/operationSemantics" },
+        "cancel": { "$ref": "#/$defs/operationSemantics" },
+        "checkpoint": { "$ref": "#/$defs/operationSemantics" },
+        "resume": { "$ref": "#/$defs/operationSemantics" },
+        "result": { "$ref": "#/$defs/operationSemantics" },
+        "health": { "$ref": "#/$defs/operationSemantics" }
+      }
+    },
+    "describeRequest": {
+      "type": "object",
+      "required": ["requestId", "requestedAt", "supportedVersions"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "requestedAt": { "$ref": "#/$defs/timestamp" },
+        "supportedVersions": {
+          "type": "array",
+          "items": { "const": "1.0" },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "describeResponse": {
+      "type": "object",
+      "required": ["requestId", "executorId", "adapterType", "protocolVersion", "capabilities", "flags", "limits", "semantics", "governance"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "adapterType": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "protocolVersion": { "$ref": "#/$defs/schemaVersion" },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/capability" } },
+        "flags": {
+          "type": "array",
+          "items": { "enum": ["EVENTS", "CANCEL", "SAFE_POINT", "CHECKPOINT", "RESUME", "READ_ONLY_RESUME"] },
+          "uniqueItems": true
+        },
+        "limits": { "$ref": "#/$defs/limits" },
+        "semantics": { "$ref": "#/$defs/semantics" },
+        "governance": { "$ref": "#/$defs/governance" }
+      }
+    },
+    "healthRequest": {
+      "type": "object",
+      "required": ["requestId", "executorId", "observedAt"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "observedAt": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "healthResponse": {
+      "type": "object",
+      "required": ["requestId", "executorId", "state", "load", "observedAt", "traceId"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "state": { "$ref": "#/$defs/healthState" },
+        "load": { "type": "number", "minimum": 0, "maximum": 1 },
+        "observedAt": { "$ref": "#/$defs/timestamp" },
+        "message": { "type": "string", "maxLength": 512 },
+        "traceId": { "$ref": "#/$defs/traceId" }
+      }
+    },
+    "assignment": {
+      "type": "object",
+      "required": ["assignmentId", "agentProfileId", "roleId", "executorId", "priority"],
+      "properties": {
+        "assignmentId": { "$ref": "#/$defs/id" },
+        "agentProfileId": { "$ref": "#/$defs/id" },
+        "roleId": { "$ref": "#/$defs/id" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "priority": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "lease": {
+      "type": "object",
+      "required": ["leaseId", "runId", "issuedAt", "expiresAt", "status"],
+      "properties": {
+        "leaseId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" },
+        "issuedAt": { "$ref": "#/$defs/timestamp" },
+        "expiresAt": { "$ref": "#/$defs/timestamp" },
+        "status": { "enum": ["ACTIVE", "EXPIRED", "REVOKED"] }
+      }
+    },
+    "resourceScope": {
+      "type": "object",
+      "required": ["resourceSpaceId", "policySetId", "policyVersion", "permissions"],
+      "properties": {
+        "resourceSpaceId": { "$ref": "#/$defs/id" },
+        "policySetId": { "$ref": "#/$defs/id" },
+        "policyVersion": { "type": "integer", "minimum": 1 },
+        "permissions": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "required": ["maxDurationMillis", "maxActions", "maxOutputBytes"],
+      "properties": {
+        "maxDurationMillis": { "type": "integer", "minimum": 1 },
+        "maxActions": { "type": "integer", "minimum": 1 },
+        "maxOutputBytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "canonicalGovernanceContext": {
+      "type": "object",
+      "description": "References to canonical authorization facts. The control plane resolves and verifies every reference before marking an operation VERIFIED.",
+      "required": ["schemaVersion", "actionId", "actionDigest", "delegationId", "policyDecisionId", "approvalId"],
+      "properties": {
+        "schemaVersion": { "$ref": "#/$defs/schemaVersion" },
+        "actionId": { "$ref": "#/$defs/id" },
+        "actionDigest": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{16,128}$" },
+        "delegationId": { "$ref": "#/$defs/id" },
+        "policyDecisionId": { "$ref": "#/$defs/id" },
+        "approvalId": { "$ref": "#/$defs/id" }
+      }
+    },
+    "startRequest": {
+      "type": "object",
+      "required": ["requestId", "idempotencyKey", "organizationId", "runId", "nodeId", "agentProfileId", "agentInstanceId", "executorId", "assignment", "lease", "budget", "resourceScope", "inputs", "requestedAt"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "idempotencyKey": { "$ref": "#/$defs/idempotencyKey" },
+        "organizationId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" },
+        "nodeId": { "$ref": "#/$defs/id" },
+        "agentProfileId": { "$ref": "#/$defs/id" },
+        "agentInstanceId": { "$ref": "#/$defs/id" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "assignment": { "$ref": "#/$defs/assignment" },
+        "lease": { "$ref": "#/$defs/lease" },
+        "budget": { "$ref": "#/$defs/budget" },
+        "resourceScope": { "$ref": "#/$defs/resourceScope" },
+        "governanceContext": { "$ref": "#/$defs/canonicalGovernanceContext" },
+        "inputs": { "type": "object", "additionalProperties": { "type": "string", "maxLength": 4096 } },
+        "requestedAt": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "startResponse": {
+      "type": "object",
+      "required": ["requestId", "idempotencyKey", "runId", "status", "state", "traceId"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "idempotencyKey": { "$ref": "#/$defs/idempotencyKey" },
+        "runId": { "$ref": "#/$defs/id" },
+        "status": { "$ref": "#/$defs/operationStatus" },
+        "state": { "$ref": "#/$defs/runState" },
+        "governanceContextStatus": { "enum": ["NOT_SUPPLIED", "VERIFIED", "EVIDENCE_GAP"] },
+        "governanceContext": { "$ref": "#/$defs/canonicalGovernanceContext" },
+        "traceId": { "$ref": "#/$defs/traceId" },
+        "error": { "$ref": "#/$defs/structuredError" }
+      }
+    },
+    "cursor": {
+      "type": "object",
+      "required": ["sequence", "token"],
+      "properties": {
+        "sequence": { "type": "integer", "minimum": 0 },
+        "token": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "actionRequest": {
+      "type": "object",
+      "required": ["actionId", "idempotencyKey", "capabilityId", "operation", "actionDigest", "target", "inputSummary"],
+      "properties": {
+        "actionId": { "$ref": "#/$defs/id" },
+        "idempotencyKey": { "$ref": "#/$defs/idempotencyKey" },
+        "capabilityId": { "$ref": "#/$defs/id" },
+        "operation": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actionDigest": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{16,128}$" },
+        "target": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "inputSummary": { "type": "object", "additionalProperties": { "type": "string", "maxLength": 512 } }
+      }
+    },
+    "eventPayload": {
+      "type": "object",
+      "required": ["kind", "state"],
+      "properties": {
+        "kind": { "enum": ["STARTED", "PROGRESS", "ACTION_REQUEST", "RESULT", "ERROR", "CANCEL_REQUESTED", "CANCEL_CONFIRMED", "CHECKPOINT", "RESUME"] },
+        "state": { "$ref": "#/$defs/runState" },
+        "message": { "type": "string", "maxLength": 2048 },
+        "actionRequest": { "$ref": "#/$defs/actionRequest" },
+        "resultRef": { "$ref": "#/$defs/id" },
+        "error": { "$ref": "#/$defs/structuredError" }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": ["schemaVersion", "eventId", "type", "sequence", "timestamp", "traceId", "organizationId", "executorId", "runId", "payload"],
+      "properties": {
+        "schemaVersion": { "$ref": "#/$defs/schemaVersion" },
+        "eventId": { "$ref": "#/$defs/id" },
+        "type": { "const": "agent.adapter.event" },
+        "sequence": { "type": "integer", "minimum": 1 },
+        "timestamp": { "$ref": "#/$defs/timestamp" },
+        "traceId": { "$ref": "#/$defs/traceId" },
+        "organizationId": { "$ref": "#/$defs/id" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "agentProfileId": { "$ref": "#/$defs/id" },
+        "agentInstanceId": { "$ref": "#/$defs/id" },
+        "resourceSpaceId": { "$ref": "#/$defs/id" },
+        "missionId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" },
+        "nodeId": { "$ref": "#/$defs/id" },
+        "nodeRunId": { "$ref": "#/$defs/id" },
+        "actionId": { "$ref": "#/$defs/id" },
+        "actionDigest": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{16,128}$" },
+        "delegationId": { "$ref": "#/$defs/id" },
+        "policyDecisionId": { "$ref": "#/$defs/id" },
+        "approvalId": { "$ref": "#/$defs/id" },
+        "governanceContextDigest": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{16,128}$" },
+        "governanceContextStatus": { "enum": ["NOT_SUPPLIED", "VERIFIED", "EVIDENCE_GAP"] },
+        "payload": { "$ref": "#/$defs/eventPayload" }
+      }
+    },
+    "eventsRequest": {
+      "type": "object",
+      "required": ["requestId", "executorId", "organizationId", "runId", "cursor"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "organizationId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" },
+        "cursor": { "$ref": "#/$defs/cursor" }
+      }
+    },
+    "eventsResponse": {
+      "type": "object",
+      "required": ["requestId", "executorId", "organizationId", "runId", "events", "nextCursor", "traceId"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "organizationId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" },
+        "events": { "type": "array", "items": { "$ref": "#/$defs/event" } },
+        "nextCursor": { "$ref": "#/$defs/cursor" },
+        "traceId": { "$ref": "#/$defs/traceId" },
+        "error": { "$ref": "#/$defs/structuredError" }
+      }
+    },
+    "cancelRequest": {
+      "type": "object",
+      "required": ["requestId", "idempotencyKey", "executorId", "organizationId", "runId", "reason", "requestedAt"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "idempotencyKey": { "$ref": "#/$defs/idempotencyKey" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "organizationId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "requestedAt": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "cancelResponse": {
+      "type": "object",
+      "required": ["requestId", "idempotencyKey", "runId", "status", "confirmed", "traceId"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "idempotencyKey": { "$ref": "#/$defs/idempotencyKey" },
+        "runId": { "$ref": "#/$defs/id" },
+        "status": { "$ref": "#/$defs/operationStatus" },
+        "confirmed": { "type": "boolean" },
+        "traceId": { "$ref": "#/$defs/traceId" },
+        "error": { "$ref": "#/$defs/structuredError" }
+      }
+    },
+    "checkpointRequest": {
+      "type": "object",
+      "required": ["requestId", "idempotencyKey", "executorId", "organizationId", "runId", "checkpointId", "requestedAt"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "idempotencyKey": { "$ref": "#/$defs/idempotencyKey" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "organizationId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" },
+        "checkpointId": { "$ref": "#/$defs/id" },
+        "requestedAt": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "resumeRequest": {
+      "type": "object",
+      "required": ["requestId", "idempotencyKey", "executorId", "organizationId", "runId", "checkpointId", "requestedAt"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "idempotencyKey": { "$ref": "#/$defs/idempotencyKey" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "organizationId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" },
+        "checkpointId": { "$ref": "#/$defs/id" },
+        "requestedAt": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "operationResponse": {
+      "type": "object",
+      "required": ["requestId", "idempotencyKey", "runId", "status", "traceId"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "idempotencyKey": { "$ref": "#/$defs/idempotencyKey" },
+        "runId": { "$ref": "#/$defs/id" },
+        "status": { "$ref": "#/$defs/operationStatus" },
+        "referenceId": { "$ref": "#/$defs/id" },
+        "capabilitySupported": { "type": "boolean" },
+        "traceId": { "$ref": "#/$defs/traceId" },
+        "error": { "$ref": "#/$defs/structuredError" }
+      }
+    },
+    "resultRequest": {
+      "type": "object",
+      "required": ["requestId", "executorId", "organizationId", "runId"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "executorId": { "$ref": "#/$defs/id" },
+        "organizationId": { "$ref": "#/$defs/id" },
+        "runId": { "$ref": "#/$defs/id" }
+      }
+    },
+    "artifactRef": {
+      "type": "object",
+      "required": ["artifactId", "mediaType", "locationRef", "contentDigest"],
+      "properties": {
+        "artifactId": { "$ref": "#/$defs/id" },
+        "mediaType": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "locationRef": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "contentDigest": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{16,128}$" },
+        "size": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "evidenceRef": {
+      "type": "object",
+      "required": ["evidenceId", "kind", "digest"],
+      "properties": {
+        "evidenceId": { "$ref": "#/$defs/id" },
+        "kind": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{16,128}$" }
+      }
+    },
+    "usage": {
+      "type": "object",
+      "required": ["inputTokens", "outputTokens"],
+      "properties": {
+        "inputTokens": { "type": "integer", "minimum": 0 },
+        "outputTokens": { "type": "integer", "minimum": 0 },
+        "cost": { "type": ["number", "null"], "minimum": 0 },
+        "currency": { "type": ["string", "null"], "minLength": 3, "maxLength": 16 }
+      }
+    },
+    "budgetReport": {
+      "type": "object",
+      "required": ["usedActions", "actionLimit"],
+      "properties": {
+        "usedActions": { "type": "integer", "minimum": 0 },
+        "actionLimit": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "resultRequestResponseBase": {
+      "type": "object",
+      "required": ["requestId", "runId", "status", "summary", "artifacts", "evidence", "traceId"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "runId": { "$ref": "#/$defs/id" },
+        "resultId": { "$ref": "#/$defs/id" },
+        "status": { "enum": ["RUNNING", "SUCCEEDED", "CANCELLED", "FAILED", "REJECTED"] },
+        "summary": { "type": "string", "maxLength": 4096 },
+        "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifactRef" } },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidenceRef" } },
+        "usage": { "$ref": "#/$defs/usage" },
+        "budget": { "$ref": "#/$defs/budgetReport" },
+        "traceId": { "$ref": "#/$defs/traceId" },
+        "error": { "$ref": "#/$defs/structuredError" }
+      }
+    },
+    "resultResponse": { "$ref": "#/$defs/resultRequestResponseBase" }
+  }
+}

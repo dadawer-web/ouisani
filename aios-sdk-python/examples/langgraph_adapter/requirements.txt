@@ -1,0 +1,3 @@
+# Optional P4-06 example dependency.  The core neuron-executor-v1 package
+# remains standard-library-only.
+langgraph==1.1.10

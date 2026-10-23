@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neuron-executor-sdk"
+version = "1.0.0"
+description = "Independent standard-library Python Executor SDK for Neuron Agent Adapter Protocol v1"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.neuron-executor]
+protocol-version = "1.0"
+legacy-syscall-module = "aios.py"
