@@ -6,6 +6,7 @@ param(
     [string]$FrontendUrl = "http://localhost:5173/",
     [switch]$NoHttpStub,
     [switch]$NoFrontendCheck,
+    [switch]$SeedDemo,
     [switch]$Stop
 )
 
@@ -252,28 +253,135 @@ try {
         }
         foreach ($candidate in (@("http://127.0.0.1:5173/") + $frontCandidates | Select-Object -Unique)) {
             try {
-                $frontResponse = Invoke-WebRequest -UseBasicParsing -DisableKeepAlive -Uri $candidate -TimeoutSec 5
-                if ($frontResponse.StatusCode -ne 200) { throw "HTTP $($frontResponse.StatusCode)" }
-                $frontend.status = "PASS"
-                $frontend.url = $FrontendUrl
-                $frontend.Remove("message")
+                $statusCode = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 3 $candidate 2>$null)
+                if ($statusCode -ne "200") {
+                    $frontResponse = Invoke-WebRequest -UseBasicParsing -DisableKeepAlive -Uri $candidate -TimeoutSec 3
+                    if ($frontResponse.StatusCode -ne 200) { throw "HTTP $($frontResponse.StatusCode)" }
+                }
+                $frontend = @{ status = "PASS"; url = $FrontendUrl }
                 break
             } catch {
-                $frontend.status = "NOT_PROVEN"
-                $frontend.message = "前端资源不可达；后端已启动，未自动启动未知前端进程。"
+                $frontend = @{
+                    status = "NOT_PROVEN"
+                    url = $FrontendUrl
+                    message = "前端资源不可达；后端已启动，未自动启动未知前端进程。"
+                }
             }
+        }
+    }
+
+    $demoSeed = $null
+    if ($SeedDemo) {
+        $existingOrgs = Invoke-RestMethod -WebSession $session -Uri "$baseUrl/api/v1/organizations"
+        $hasDemoOrg = @($existingOrgs.items | Where-Object { $_.organizationId -eq "org-software-rd" }).Count -gt 0
+        if (-not $hasDemoOrg) {
+            function Invoke-SeedPost([string]$Path, [string]$Key, [hashtable]$BodyObj) {
+                $jsonBytes = [System.Text.Encoding]::UTF8.GetBytes(($BodyObj | ConvertTo-Json -Depth 8 -Compress))
+                return Invoke-RestMethod -WebSession $session -Method Post -Uri "$baseUrl$Path" `
+                    -Headers @{ "Idempotency-Key" = $Key } -ContentType "application/json; charset=utf-8" -Body $jsonBytes
+            }
+            $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 1000
+            Invoke-SeedPost "/api/v1/organizations" "seed-org-rd" @{
+                organizationId = "org-software-rd"; displayName = "Software R&D Security Governance"; status = "ACTIVE"
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/executors" "seed-exec-analyst" @{
+                executorId = "executor-demo-analyst"; adapterType = "builtin-query"; protocolVersion = "1.0"
+                governanceLevel = "GOVERNED"; capabilities = @(@{
+                    capabilityId = "cap-code-read"; name = "read"; schemaVersion = "1.0"
+                    operations = @("read"); minimumGovernance = "GOVERNED"
+                })
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/executors/executor-demo-analyst/health" "seed-health-analyst" @{
+                status = "AVAILABLE"; observedAt = $nowMs
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/organizations/org-software-rd/roles" "seed-role-analyst" @{
+                organizationId = "org-software-rd"; roleId = "role-security-analyst"; name = "Security Analyst"
+                description = "Analyze repository authentication module and audit side-effect boundaries"
+                capabilityRequirements = @(@{
+                    capabilityId = "cap-code-read"; schemaVersion = "1.0"
+                    requiredOperations = @("read"); minimumGovernance = "GOVERNED"
+                })
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/organizations/org-software-rd/agent-profiles" "seed-profile-analyst" @{
+                organizationId = "org-software-rd"; agentProfileId = "profile-security-analyst"
+                roleId = "role-security-analyst"; displayName = "Auth Security Analyst"
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/organizations/org-software-rd/executor-assignments" "seed-assign-analyst" @{
+                organizationId = "org-software-rd"; assignmentId = "assignment-security-analyst"
+                agentProfileId = "profile-security-analyst"; executorId = "executor-demo-analyst"; priority = 0
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/organizations/org-software-rd/resource-spaces" "seed-space-auth" @{
+                organizationId = "org-software-rd"; resourceSpaceId = "space-auth-repo"; connectorType = "file"
+                rootLocator = "resource://auth-module"; readOnly = $true; writeAllowed = $false
+                prohibitedRanges = @(); retentionPolicy = "audit-30d"
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/organizations/org-software-rd/policies" "seed-policy-rd" @{
+                organizationId = "org-software-rd"; policySetId = "policy-zero-trust-rd"; policyVersion = 1
+                allowedOperations = @("read"); resourceSpaceIds = @("space-auth-repo")
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/organizations/org-software-rd/policy-bindings" "seed-binding-rd" @{
+                organizationId = "org-software-rd"; bindingId = "binding-security-analyst"
+                policySetId = "policy-zero-trust-rd"; policyVersion = 1; agentProfileId = "profile-security-analyst"
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/organizations/org-software-rd/missions" "seed-mission-login" @{
+                missionId = "mission-login-audit"; organizationId = "org-software-rd"
+                resourceSpaceId = "space-auth-repo"; policySetId = "policy-zero-trust-rd"; policyVersion = 1
+                goal = "Audit login module exception handling, verify patch safety, and produce release evidence"
+                artifactContract = @("application/json"); acceptanceConditions = @("All side effects governed", "Evidence digest verified")
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/missions/mission-login-audit/plans" "seed-plan-pub" @{
+                action = "PUBLISH"; planVersion = 1; source = "TEMPLATE"
+                nodes = @(@{
+                    nodeId = "node-analyze-login"; kind = "read"
+                    description = "Inspect login error handling and generate patch verification report"; dependencies = @()
+                })
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/missions/mission-login-audit/plans" "seed-plan-confirm" @{
+                action = "CONFIRM"; planVersion = 1
+            } | Out-Null
+            $createdRun = Invoke-SeedPost "/api/v1/missions/mission-login-audit/runs" "seed-run-start" @{
+                planVersion = 1
+            }
+            $seedRunId = $createdRun.runId
+            $digest = "sha256:" + ("a" * 64)
+            Invoke-SeedPost "/api/v1/runs/$seedRunId/nodes/node-analyze-login/route" "seed-node-route" @{
+                agentProfileId = "profile-security-analyst"; agentInstanceId = "instance-security-analyst-1"
+                assignmentLeaseId = "lease-analyst-1"; policyLeaseId = "policy-lease-analyst-1"
+                policyBindingId = "binding-security-analyst"; resourceSpaceId = "space-auth-repo"
+                policySetId = "policy-zero-trust-rd"; resourceOperation = "read"
+                actionDigest = $digest; leaseSeconds = 3600; budgetSeconds = 3600
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/runs/$seedRunId/approvals" "seed-approval-1" @{
+                decisionId = "decision-login-patch-write"; agentInstanceId = "instance-security-analyst-1"
+                actionId = "action-login-patch-write"; actionDigest = $digest
+                parameterSummary = "Apply exception handling patch to AuthController.java"; risk = "HIGH"
+                delegationId = "delegation-analyst-1"; policySetId = "policy-zero-trust-rd"
+                ruleId = "default-deny-write"; capability = "read"
+                resourceSpaceId = "space-auth-repo"; ttlSeconds = 3600
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/runs/$seedRunId/artifacts" "seed-artifact-1" @{
+                artifactId = "artifact-login-audit-report"; producerAgentId = "instance-security-analyst-1"
+                producerExecutorId = "executor-demo-analyst"; mediaType = "application/json"
+                schemaVersion = "1.0"; locationRef = "resource://auth-module/login-audit-report.json"
+                contentDigest = "sha256:" + ("b" * 64); size = 512
+            } | Out-Null
+            $demoSeed = @{ status = "SEEDED"; organizationId = "org-software-rd"; missionId = "mission-login-audit"; runId = $seedRunId; approvalId = "decision-login-patch-write"; artifactId = "artifact-login-audit-report" }
+        } else {
+            $demoSeed = @{ status = "ALREADY_PRESENT"; organizationId = "org-software-rd" }
         }
     }
 
     $record = @{ startedAt = [DateTime]::UtcNow.ToString("o"); dataRoot = $DataRoot; port = $Port; processes = $processes }
     $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $runtimeRoot "pids.json") -Encoding UTF8
-    Write-Result @{
+    $resultPayload = @{
         status = "PASS"; code = "LOCAL_ALPHA_STARTED"; profile = $health.profile; port = $Port; dataRoot = $DataRoot
         databaseSchemaVersion = $health.databaseSchemaVersion; javaMajorVersion = $health.javaMajorVersion
         adapters = $handshake.adapters; frontend = $frontend; pids = $processes.pid
         toolchain = @{ javaPath = $java; javaPathOrder = $javaPathOrder; mavenJavaMajor = [int]$mvnJava.Groups[1].Value; node = $nodeVersionText; npm = $npmVersionText }
         stopCommand = ".\scripts\start-local.ps1 -Stop -DataRoot `"$DataRoot`""
     }
+    if ($null -ne $demoSeed) { $resultPayload.demoSeed = $demoSeed }
+    Write-Result $resultPayload
 } catch {
     foreach ($entry in $processes) {
         $process = Get-Process -Id ([int]$entry.pid) -ErrorAction SilentlyContinue
