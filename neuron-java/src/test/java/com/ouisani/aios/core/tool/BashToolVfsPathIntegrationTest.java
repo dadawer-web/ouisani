@@ -1,6 +1,12 @@
 package com.ouisani.aios.core.tool;
 
 import com.ouisani.aios.core.VfsManager;
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.ActionGate;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
+import com.ouisani.aios.core.permission.PermissionChecker;
+import com.ouisani.aios.core.permission.PermissionDecision;
+import com.ouisani.aios.core.sandbox.LocalBackend;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -47,8 +53,9 @@ class BashToolVfsPathIntegrationTest {
         // 2. LLM 生成的命令引用 VFS 虚拟路径 /factory/agent.py
         //    若 VFS 翻译未生效，bash 在宿主机根目录找不到 /factory/agent.py → test -f 失败
         BashTool bash = new BashTool();
-        ToolContext ctx = new ToolContext("vfs-e2e-test", null, null);
-        ToolOutput out = bash.call(new BashTool.Input("test -f /factory/agent.py && echo FOUND"), ctx);
+        ToolOutput out = executeGoverned(bash,
+                new BashTool.Input("test -f /factory/agent.py && echo FOUND"),
+                "action-vfs-find");
 
         assertTrue(out.success(), () -> "bash 应能在翻译后的物理路径找到文件。输出: " + out.toText());
         assertTrue(out.toText().contains("FOUND"),
@@ -61,8 +68,8 @@ class BashToolVfsPathIntegrationTest {
         Files.writeString(notes, " vfs-content-marker ");
 
         BashTool bash = new BashTool();
-        ToolContext ctx = new ToolContext("vfs-e2e-test", null, null);
-        ToolOutput out = bash.call(new BashTool.Input("cat /factory/notes.txt"), ctx);
+        ToolOutput out = executeGoverned(bash, new BashTool.Input("cat /factory/notes.txt"),
+                "action-vfs-read");
 
         assertTrue(out.success(), () -> "cat 应成功。输出: " + out.toText());
         assertTrue(out.toText().contains("vfs-content-marker"),
@@ -76,10 +83,35 @@ class BashToolVfsPathIntegrationTest {
         VfsManager.instance().unregisterPhysicalWorkspace(VFS_PREFIX);
 
         BashTool bash = new BashTool();
-        ToolContext ctx = new ToolContext("vfs-e2e-test", null, null);
-        ToolOutput out = bash.call(new BashTool.Input("test -f /factory/missing.py"), ctx);
+        ToolOutput out = executeGoverned(bash, new BashTool.Input("test -f /factory/missing.py"),
+                "action-vfs-missing");
 
         assertTrue(!out.success() || !out.toText().contains("FOUND"),
                 () -> "无映射时 test -f /factory/missing.py 不应找到文件。输出: " + out.toText());
+    }
+
+    /** Exercise the real local shell only through the canonical governed boundary. */
+    private ToolOutput executeGoverned(BashTool tool, BashTool.Input input, String actionId) {
+        ActionEnvelope action = ActionEnvelope.forTool(
+                "org-vfs-e2e", "workflow-vfs-e2e", "run-vfs-e2e", "trace-vfs-e2e",
+                "agent-vfs-e2e", null, null, "node-vfs-e2e", 1,
+                tool.name(), "execute", tempFactory.toString(), input.toJson(),
+                actionId, "key-" + actionId, "executor-vfs-e2e",
+                "policy-vfs-e2e", "approval-vfs-e2e");
+        GovernedToolExecutor.ExecutionResult result = new GovernedToolExecutor(ActionGate.instance())
+                .execute(action, tool, input,
+                        new ToolContext(action.agentId(), null, tempFactory.toString(), LocalBackend.instance()),
+                        acceptingChecker());
+        return result.output();
+    }
+
+    private static PermissionChecker acceptingChecker() {
+        return new PermissionChecker() {
+            @Override
+            public <I extends ToolInput> PermissionDecision checkPermission(
+                    Tool<I> tool, I input, ToolContext context) {
+                return PermissionDecision.allow("test governed fixture", "test");
+            }
+        };
     }
 }

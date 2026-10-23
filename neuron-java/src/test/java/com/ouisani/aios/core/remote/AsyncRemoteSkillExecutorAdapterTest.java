@@ -18,10 +18,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@link AsyncRemoteSkillExecutorAdapter} 单元测试 — 验证 submit→poll→retrieve 轮询收敛回同步 String 语义。
+ * {@link AsyncRemoteSkillExecutorAdapter} 单元测试 — 验证 legacy Slurm 调用方不会绕过治理边界。
  * <p>
- * 复用 {@link SlurmExecutorTest} 的状态机 mock 模式（slurm 是唯一覆写真异步的 executor）。
- * 不实际提交 Slurm 作业 — mock runner 按 command[0]/shell 内容分发 canned 结果。
+ * 不实际提交 Slurm 作业 — governed submission 的状态机覆盖在
+ * {@link SlurmExecutorCanonicalBoundaryTest}；本类确认旧 adapter 会 fail-closed。
  */
 class AsyncRemoteSkillExecutorAdapterTest {
 
@@ -95,12 +95,12 @@ class AsyncRemoteSkillExecutorAdapterTest {
     }
 
     @Test
-    @DisplayName("submit→poll(COMPLETED)→retrieve → 返回 stdout（含 cat slurm-*.out 内容）")
-    void submitPollRetrieve_completed_returnsStdout() {
+    @DisplayName("legacy submit→poll→retrieve → 没有 canonical context 时返回空串")
+    void legacySubmitPollRetrieve_requiresGovernedBoundary() {
         String out = adapter.execute("agent-1", "train-skill", "--epochs 10", "/work");
 
-        assertTrue(out.contains("train-done"),
-                "should return stdout from retrieve: " + out);
+        assertEquals("", out);
+        assertTrue(runner.allCommands.isEmpty());
     }
 
     @Test
@@ -137,29 +137,12 @@ class AsyncRemoteSkillExecutorAdapterTest {
     }
 
     @Test
-    @DisplayName("命令拼接：args 非空 → 'skillName args'；args 空 → 'skillName'（捕获 sbatch 脚本末行断言）")
-    void commandConcatenation() {
-        adapter.execute("agent-1", "train-skill", "--epochs 10", "/work");
+    @DisplayName("legacy adapter 不观察命令正文，也不触发 sbatch")
+    void legacyAdapter_doesNotReachSubmissionLeaf() {
+        String out = adapter.execute("agent-1", "train-skill", "--epochs 10", "/work");
 
-        // buildBatchScript 末行即用户命令
-        String[] lines = runner.capturedScript.split("\n");
-        String lastNonEmpty = "";
-        for (String line : lines) {
-            if (!line.isBlank()) lastNonEmpty = line;
-        }
-        assertEquals("train-skill --epochs 10", lastNonEmpty,
-                "command should be skillName + ' ' + args: " + runner.capturedScript);
-
-        // args 空 → 仅 skillName
-        runner.capturedScript = "";
-        adapter.execute("agent-1", "bare-skill", "", "/work");
-        lines = runner.capturedScript.split("\n");
-        lastNonEmpty = "";
-        for (String line : lines) {
-            if (!line.isBlank()) lastNonEmpty = line;
-        }
-        assertEquals("bare-skill", lastNonEmpty,
-                "blank args → command is skillName only: " + runner.capturedScript);
+        assertEquals("", out);
+        assertTrue(runner.allCommands.isEmpty());
     }
 
     @Test

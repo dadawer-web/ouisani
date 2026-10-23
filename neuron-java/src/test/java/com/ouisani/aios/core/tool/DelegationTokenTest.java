@@ -36,9 +36,13 @@ class DelegationTokenTest {
     @Test
     void signatureAndExpiryAreChecked() throws Exception {
         DelegationToken root = DelegationToken.root("root");
-        DelegationToken shortLived = DelegationToken.issueChild(root, "child", Set.of("tool:file_read"), 1, 1);
+        // Keep enough margin for a loaded CI worker to observe the token
+        // before the expiry assertion.  The previous 1 ms window could expire
+        // before the first assertion and made this security regression test
+        // nondeterministic.
+        DelegationToken shortLived = DelegationToken.issueChild(root, "child", Set.of("tool:file_read"), 250, 1);
         assertTrue(shortLived.isValid());
-        Thread.sleep(8);
+        Thread.sleep(350);
         assertFalse(shortLived.isValid());
         assertFalse(shortLived.consumeCall());
     }

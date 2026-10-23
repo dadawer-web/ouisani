@@ -15,10 +15,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@link SlurmExecutor} 单元测试 — 静态方法 + 状态机 mock runner 行为测试。
+ * {@link SlurmExecutor} 单元测试 — 静态方法 + legacy entry fail-closed 行为测试。
  * <p>
- * 不实际提交任何 Slurm 作业。Mock runner 按 command[0] 分发 canned 结果，
- * 模拟 sbatch → sacct 轮询 → cat 输出 → cleanup 的完整生命周期。
+ * 不实际提交任何 Slurm 作业。真实作业生命周期由 governed submission
+ * boundary 的独立测试覆盖；这里保留 runner 状态机供后续 polling/retrieve 切片复用。
  */
 class SlurmExecutorTest {
 
@@ -217,71 +217,56 @@ class SlurmExecutorTest {
     // ── 行为测试（状态机 mock） ──
 
     @Test
-    @DisplayName("本地 sbatch + COMPLETED → success，stdout 来自 cat slurm-{jobId}.out")
-    void localSbatch_completed_returnsSuccess() {
+    @DisplayName("legacy execute → no governed context 时拒绝，不触发 sbatch")
+    void legacyExecute_requiresGovernedBoundary() {
         RemoteExecutorConfig cfg = RemoteExecutorConfig.slurm("gpu", 4, 1);
-        // 重新构造带 timeoutSeconds=5 的 cfg（默认 600 太长，轮询超时上限也受其限制）
         cfg = withTimeout(cfg, 5);
 
         RemoteResult r = executor.execute(cfg, "python train.py", "/work");
 
-        assertTrue(r.success(), "should be success: " + r.errorMessage());
-        assertEquals(0, r.exitCode());
-        assertTrue(r.stdout().contains("train-done"),
-                "stdout should come from cat .out: " + r.stdout());
-        // 应该看到 sbatch + sacct + cat .out + cat .err + cleanup 命令序列
-        assertFalse(runner.allCommands.isEmpty());
+        assertFalse(r.success());
+        assertTrue(r.errorMessage().contains("slurm_requires_governed_executor"));
+        assertTrue(runner.allCommands.isEmpty());
     }
 
     @Test
-    @DisplayName("本地 sbatch + FAILED → failure，exitCode=1，errorMessage 含 FAILED")
-    void localSbatch_failed_returnsFailure() {
-        runner.defaultSacctResponse = "FAILED";
-        runner.catErrResponse = "oom killed";
+    @DisplayName("legacy submit → 抛出结构化拒绝，不触发 sbatch")
+    void legacySubmit_requiresGovernedBoundary() {
         RemoteExecutorConfig cfg = withTimeout(RemoteExecutorConfig.slurm("gpu", 4, 1), 5);
 
-        RemoteResult r = executor.execute(cfg, "python train.py", "/work");
+        RemoteJobException failure = org.junit.jupiter.api.Assertions.assertThrows(
+                RemoteJobException.class,
+                () -> executor.submit(cfg, "python train.py", "/work"));
 
-        assertFalse(r.success());
-        assertEquals(1, r.exitCode());
-        assertTrue(r.errorMessage().contains("FAILED"),
-                "errorMessage should contain FAILED: " + r.errorMessage());
+        assertTrue(failure.getMessage().contains("slurm_requires_governed_executor"));
+        assertTrue(runner.allCommands.isEmpty());
     }
 
     @Test
-    @DisplayName("本地 sbatch + 永不终态 → timeout + scancel 调用")
-    void localSbatch_neverTerminal_timesOutAndScancels() {
-        runner.defaultSacctResponse = "RUNNING"; // 永不终态
+    @DisplayName("legacy synchronous execute → 不因配置看似可用而绕过治理")
+    void legacyExecute_doesNotFallBackToPolling() {
+        runner.defaultSacctResponse = "RUNNING";
         RemoteExecutorConfig cfg = withTimeout(RemoteExecutorConfig.slurm("gpu", 4, 1), 2);
 
         RemoteResult r = executor.execute(cfg, "python train.py", "/work");
 
         assertFalse(r.success());
-        assertEquals(-1, r.exitCode());
-        assertTrue(r.errorMessage().contains("timed out"),
-                "errorMessage should mention timed out: " + r.errorMessage());
-        // 验证 scancel 被调用
-        assertFalse(runner.cancelledJobs.isEmpty(),
-                "scancel should be invoked: " + runner.cancelledJobs);
-        assertEquals("12345", runner.cancelledJobs.get(0));
+        assertTrue(r.errorMessage().contains("slurm_requires_governed_executor"));
+        assertTrue(runner.allCommands.isEmpty());
     }
 
     @Test
-    @DisplayName("远程模式（slurmLoginHost 非空）→ 经 SshExecutor 透传，ssh 捕获含 sbatch --parsable")
-    void remoteMode_delegatesToSshExecutor() {
+    @DisplayName("legacy remote execute → 不经裸 SSH 透传")
+    void remoteMode_requiresGovernedBoundary() {
         RemoteExecutorConfig cfg = withTimeout(
                 RemoteExecutorConfig.slurm("login1.cluster", "gpu", 4, 1, "/remote/work"),
                 5);
 
         RemoteResult r = executor.execute(cfg, "python train.py", "/remote/work");
 
-        assertTrue(r.success(), "should be success: " + r.errorMessage());
-        assertTrue(r.stdout().contains("train-done"),
-                "stdout from remote cat: " + r.stdout());
-        // 至少捕获到 sbatch/sacct/cat 三类 ssh 命令
-        assertFalse(runner.sshCaptured.isEmpty(), "should have ssh calls");
-        boolean hasSbatch = runner.sshCaptured.stream().anyMatch(s -> s.contains("sbatch --parsable"));
-        assertTrue(hasSbatch, "ssh should carry sbatch --parsable: " + runner.sshCaptured);
+        assertFalse(r.success());
+        assertTrue(r.errorMessage().contains("slurm_requires_governed_executor"));
+        assertTrue(runner.sshCaptured.isEmpty());
     }
 
     @Test

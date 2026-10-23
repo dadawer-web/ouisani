@@ -1,14 +1,24 @@
 package com.ouisani.aios.core.remote;
 
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.ActionGate;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
+import com.ouisani.aios.core.permission.PermissionChecker;
+import com.ouisani.aios.core.permission.PermissionDecision;
+import com.ouisani.aios.core.tool.ToolContext;
+import com.ouisani.aios.core.tool.ToolInput;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -20,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ScpFileTransferTest {
 
     /** 捕获 argv + 返回预设结果的 runner。 */
-    private static class CapturingRunner implements CommandRunner {
+    private static class CapturingRunner implements GovernedCommandRunner {
         List<String> lastCommand;
         CommandRunner.CommandResult nextResult = CommandRunner.CommandResult.ok("");
 
@@ -30,7 +40,19 @@ class ScpFileTransferTest {
             this.lastCommand = command;
             return nextResult;
         }
+
+        @Override
+        public CommandResult runGoverned(List<String> command, Map<String, String> env,
+                                         File workingDir, long timeoutSeconds,
+                                         GovernedExecutionToken token) {
+            if (token == null || !token.consume()) {
+                return new CommandResult(-1, "", "scp_requires_governed_executor", false);
+            }
+            return run(command, env, workingDir, timeoutSeconds);
+        }
     }
+
+    private static final AtomicInteger ACTIONS = new AtomicInteger();
 
     private RemoteExecutorConfig sshConfig(String key, int port) {
         return new RemoteExecutorConfig("ssh", "gpu1", port, "ubuntu", key, null,
@@ -45,7 +67,8 @@ class ScpFileTransferTest {
         CapturingRunner runner = new CapturingRunner();
         ScpFileTransfer scp = new ScpFileTransfer(runner);
 
-        scp.upload(sshConfig("/home/u/.ssh/id_rsa", 2222), "/local/dir", "/remote/work");
+        execute(scp, GovernedScpTool.Input.upload(
+                sshConfig("/home/u/.ssh/id_rsa", 2222), "/local/dir", "/remote/work"));
 
         List<String> argv = runner.lastCommand;
         assertEquals("scp", argv.get(0));
@@ -67,7 +90,8 @@ class ScpFileTransferTest {
         CapturingRunner runner = new CapturingRunner();
         ScpFileTransfer scp = new ScpFileTransfer(runner);
 
-        scp.download(sshConfig(null, 22), "/remote/out.tar", "/local/out.tar");
+        execute(scp, GovernedScpTool.Input.download(
+                sshConfig(null, 22), "/remote/out.tar", "/local/out.tar"));
 
         List<String> argv = runner.lastCommand;
         // 默认 22 端口不输出 -P
@@ -85,7 +109,8 @@ class ScpFileTransferTest {
         runner.nextResult = CommandRunner.CommandResult.ok("");
         ScpFileTransfer scp = new ScpFileTransfer(runner);
 
-        RemoteResult r = scp.upload(sshConfig(null, 22), "/l", "/r");
+        RemoteResult r = execute(scp, GovernedScpTool.Input.upload(
+                sshConfig(null, 22), "/l", "/r"));
 
         assertTrue(r.success());
     }
@@ -97,7 +122,8 @@ class ScpFileTransferTest {
         runner.nextResult = CommandRunner.CommandResult.fail(1, "permission denied");
         ScpFileTransfer scp = new ScpFileTransfer(runner);
 
-        RemoteResult r = scp.upload(sshConfig(null, 22), "/l", "/r");
+        RemoteResult r = execute(scp, GovernedScpTool.Input.upload(
+                sshConfig(null, 22), "/l", "/r"));
 
         assertFalse(r.success());
         assertEquals(1, r.exitCode());
@@ -111,7 +137,8 @@ class ScpFileTransferTest {
         runner.nextResult = CommandRunner.CommandResult.timeout();
         ScpFileTransfer scp = new ScpFileTransfer(runner);
 
-        RemoteResult r = scp.upload(sshConfig(null, 22), "/l", "/r");
+        RemoteResult r = execute(scp, GovernedScpTool.Input.upload(
+                sshConfig(null, 22), "/l", "/r"));
 
         assertFalse(r.success());
         assertTrue(r.errorMessage().contains("timed out"));
@@ -122,6 +149,13 @@ class ScpFileTransferTest {
     void typeAndNullSafety() {
         ScpFileTransfer scp = new ScpFileTransfer(new CapturingRunner());
         assertEquals("scp", scp.type());
+
+        CapturingRunner rawRunner = new CapturingRunner();
+        RemoteResult raw = new ScpFileTransfer(rawRunner).upload(
+                sshConfig(null, 22), "/l", "/r");
+        assertFalse(raw.success());
+        assertTrue(raw.errorMessage().contains("scp_requires_governed_executor"));
+        assertNull(rawRunner.lastCommand);
 
         // null config
         RemoteResult r1 = scp.upload(null, "/l", "/r");
@@ -137,5 +171,29 @@ class ScpFileTransferTest {
         RemoteResult r3 = scp.download(sshConfig(null, 22), "", "/l");
         assertFalse(r3.success());
         assertTrue(r3.errorMessage().contains("remotePath"));
+    }
+
+    private static RemoteResult execute(ScpFileTransfer transfer, GovernedScpTool.Input input) {
+        String suffix = Integer.toString(ACTIONS.incrementAndGet());
+        ActionEnvelope action = ActionEnvelope.forTool(
+                "org-scp-test", "workflow-scp-test", "run-scp-test", "trace-scp-" + suffix,
+                "agent-scp-test", null, null, "node-scp-test", 1, "scp_transfer",
+                input.operation(), "scp://fixture", input.toJson(),
+                "action-scp-" + suffix, "key-scp-" + suffix, "executor-scp-test", null, null);
+        GovernedToolExecutor.ExecutionResult result = new GovernedToolExecutor(ActionGate.instance())
+                .execute(action, new GovernedScpTool(transfer), input,
+                        new ToolContext(action.agentId(), null, input.localPath()), allowingChecker());
+        assertTrue(result.output() instanceof GovernedScpTool.Output);
+        return ((GovernedScpTool.Output) result.output()).result();
+    }
+
+    private static PermissionChecker allowingChecker() {
+        return new PermissionChecker() {
+            @Override
+            public <I extends ToolInput> PermissionDecision checkPermission(
+                    com.ouisani.aios.core.tool.Tool<I> tool, I input, ToolContext context) {
+                return PermissionDecision.allow("scp boundary fixture", "test");
+            }
+        };
     }
 }

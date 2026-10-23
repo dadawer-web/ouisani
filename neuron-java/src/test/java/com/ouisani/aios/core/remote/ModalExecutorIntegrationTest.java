@@ -1,5 +1,12 @@
 package com.ouisani.aios.core.remote;
 
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.ActionGate;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
+import com.ouisani.aios.core.permission.PermissionChecker;
+import com.ouisani.aios.core.permission.PermissionDecision;
+import com.ouisani.aios.core.tool.ToolContext;
+import com.ouisani.aios.core.tool.ToolInput;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -37,7 +44,8 @@ class ModalExecutorIntegrationTest {
         ModalExecutor executor = new ModalExecutor();
         RemoteExecutorConfig config = RemoteExecutorConfig.modal(app, fn);
 
-        RemoteResult r = executor.execute(config, "hello", null);
+        GovernedModalTool.Input input = new GovernedModalTool.Input(config, "hello", null);
+        RemoteResult r = runGoverned(executor, input);
 
         assertTrue(r.success(), "Modal CLI 应成功: " + r.errorMessage());
     }
@@ -63,5 +71,32 @@ class ModalExecutorIntegrationTest {
         RemoteResult r = executor.execute(config, "hello-rest", null);
 
         assertTrue(r.success(), "Modal REST 应成功: " + r.errorMessage());
+    }
+
+    private static RemoteResult runGoverned(ModalExecutor executor,
+                                            GovernedModalTool.Input input) {
+        String suffix = Long.toString(System.nanoTime());
+        ActionEnvelope action = ActionEnvelope.forTool(
+                "r4-modal-it", "r4-modal-it", "run-modal-it", "trace-modal-it-" + suffix,
+                "agent-modal-it", null, null, "node-modal-it", 1, "modal_command",
+                "execute", "modal://configured", input.toJson(),
+                "action-modal-it-" + suffix, "key-modal-it-" + suffix,
+                "executor-modal-it", null, null);
+        GovernedToolExecutor.ExecutionResult result = new GovernedToolExecutor(ActionGate.instance())
+                .execute(action, new GovernedModalTool(executor), input,
+                        new ToolContext(action.agentId(), null, null), allowingChecker());
+        assertTrue(result.output() instanceof GovernedModalTool.Output,
+                "Modal CLI must return structured governed output");
+        return ((GovernedModalTool.Output) result.output()).result();
+    }
+
+    private static PermissionChecker allowingChecker() {
+        return new PermissionChecker() {
+            @Override
+            public <I extends ToolInput> PermissionDecision checkPermission(
+                    com.ouisani.aios.core.tool.Tool<I> tool, I input, ToolContext context) {
+                return PermissionDecision.allow("modal integration fixture", "test");
+            }
+        };
     }
 }

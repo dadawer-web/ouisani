@@ -16,18 +16,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * {@link RemoteSkillExecutorAdapter} 单元测试 — 验证 implements {@link com.ouisani.aios.core.skill.SkillChain.SkillExecutor}
- * 的路由逻辑：成功返回 stdout、失败返回空串、command 拼接、workingDir 透传、unknown type fail-fast。
+ * 的 fail-closed 兼容逻辑：未携带 canonical governed token 时不触达
+ * CommandRunner；失败仍返回空串、unknown type 仍在装配期 fail-fast。
  */
 class RemoteSkillExecutorAdapterTest {
 
     /**
-     * 复合 mock — 支持 ssh/slurm/modal 三种 type 的 CommandRunner 调用模式：
-     * <ul>
-     *   <li>ssh：单次 run，argv[0]=="ssh"，返回 {@link #sshResult}</li>
-     *   <li>modal：单次 run，argv[0]=="modal"，返回 {@link #modalResult}，stdout 末行作返回值</li>
-     *   <li>slurm：多次 run（sbatch/sacct/cat/cleanup），按 command[0] 分发</li>
-     * </ul>
-     * 捕获 argv 末项用于断言 command 拼接与 workingDir 透传。
+     * 复合 runner 保留可观测的调用记录；legacy adapter 不应触达它。
      */
     private static final class CompositeRunner implements CommandRunner {
         List<String> lastCommand;
@@ -74,15 +69,17 @@ class RemoteSkillExecutorAdapterTest {
     // ── ssh type ──
 
     @Test
-    @DisplayName("ssh type + 成功 → 返回 stdout")
-    void sshType_success_returnsStdout() {
+    @DisplayName("ssh type + 未治理调用 → 拒绝且不触达 runner")
+    void sshType_withoutGovernedContext_failsClosed() {
         runner.sshResult = CommandResult.ok("ssh-result-stdout");
         RemoteSkillExecutorAdapter adapter = new RemoteSkillExecutorAdapter(
                 "ssh", RemoteExecutorConfig.ssh("host", "user", "/key"), runner);
 
         String out = adapter.execute("agent-1", "train-skill", "arg1 arg2", "/work");
 
-        assertEquals("ssh-result-stdout", out);
+        assertEquals("", out);
+        assertTrue(runner.lastCommand == null,
+                "legacy RemoteSkillExecutorAdapter 不能绕过 governed executor");
     }
 
     @Test
@@ -100,15 +97,17 @@ class RemoteSkillExecutorAdapterTest {
     // ── modal type ──
 
     @Test
-    @DisplayName("modal type + 成功 → 返回 stdout 末行（ModalExecutor.parseStdout 逻辑）")
-    void modalType_success_returnsStdout() {
+    @DisplayName("modal type + 未治理调用 → 拒绝且不触达 runner")
+    void modalType_withoutGovernedContext_failsClosed() {
         runner.modalResult = CommandResult.ok("log line\nmodal-final-result");
         RemoteSkillExecutorAdapter adapter = new RemoteSkillExecutorAdapter(
                 "modal", RemoteExecutorConfig.modal("/app.py", "train"), runner);
 
         String out = adapter.execute("agent-1", "modal-skill", "", null);
 
-        assertEquals("modal-final-result", out);
+        assertEquals("", out);
+        assertTrue(runner.lastCommand == null,
+                "legacy RemoteSkillExecutorAdapter 不能绕过 governed executor");
     }
 
     // ── slurm type ──
@@ -118,19 +117,15 @@ class RemoteSkillExecutorAdapterTest {
     // ── 命令拼接 + workingDir 透传 ──
 
     @Test
-    @DisplayName("command 拼接 = skillName + ' ' + args；workingDir 透传到 ssh 远程 shell 的 cd 前缀")
-    void commandConcatenation_andWorkingDirPassthrough() {
+    @DisplayName("未治理 legacy 调用不拼接或发送远程命令")
+    void commandConcatenation_isBlockedBeforeRunner() {
         RemoteSkillExecutorAdapter adapter = new RemoteSkillExecutorAdapter(
                 "ssh", RemoteExecutorConfig.ssh("host", "user", "/key"), runner);
 
         adapter.execute("agent-1", "skill-name", "arg1 arg2", "/explicit/wd");
 
-        // argv 末项是远程 shell，应含 cd /explicit/wd && ... && skill-name arg1 arg2
-        String remoteShell = runner.lastCommand.get(runner.lastCommand.size() - 1);
-        assertTrue(remoteShell.contains("cd /explicit/wd"),
-                "should cd to workingDir: " + remoteShell);
-        assertTrue(remoteShell.contains("skill-name arg1 arg2"),
-                "command should be skillName + ' ' + args: " + remoteShell);
+        assertTrue(runner.lastCommand == null,
+                "未治理入口必须在命令构造和发送前拒绝");
     }
 
     // ── unknown type ──

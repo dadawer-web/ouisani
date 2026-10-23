@@ -22,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class ToolCallParserFalsePositiveTest {
 
-    private static final Set<String> REGISTERED = Set.of("glob", "bash", "file_read");
+    private static final Set<String> REGISTERED = Set.of("glob", "bash", "file_read", "file_write", "human_response");
 
     private static List<ToolCall> parse(String response) {
         return ToolCallParser.parseToolCalls(response, REGISTERED);
@@ -77,6 +77,39 @@ class ToolCallParserFalsePositiveTest {
     }
 
     @Test
+    void directTagParameterMarkupIsNormalizedToJson() {
+        // 部分模型省略 <tool_call>/<function=...> 外层，但仍使用旧的 parameter XML。
+        List<ToolCall> calls = parse(
+                "<file_write><parameter=path>/factory/app.py</parameter>"
+                        + "<parameter=content>print('ok')</parameter></file_write>");
+
+        assertEquals(1, calls.size());
+        assertEquals("file_write", calls.get(0).toolName());
+        assertEquals("{\"path\":\"/factory/app.py\",\"content\":\"print('ok')\"}",
+                calls.get(0).paramsJson());
+    }
+
+    @Test
+    void directTagParameterMarkupSupportsHumanResponseJsonContract() {
+        List<ToolCall> calls = parse(
+                "<human_response><parameter=question>continue?</parameter></human_response>");
+
+        assertEquals(1, calls.size());
+        assertEquals("{\"question\":\"continue?\"}",
+                calls.get(0).paramsJson());
+    }
+
+    @Test
+    void wrappedDirectTagParameterMarkupIsNormalized() {
+        List<ToolCall> calls = parse(
+                "<tool_call><bash><parameter=command>python3 -V</parameter></bash></tool_call>");
+
+        assertEquals(1, calls.size());
+        assertEquals("bash", calls.get(0).toolName());
+        assertEquals("{\"command\":\"python3 -V\"}", calls.get(0).paramsJson());
+    }
+
+    @Test
     void registeredNameInToolCallJsonParsed() {
         List<ToolCall> calls = parse("<tool_call>{\"name\":\"glob\",\"arguments\":{\"pattern\":\"*.java\"}}</tool_call>");
         assertEquals(1, calls.size());
@@ -89,6 +122,28 @@ class ToolCallParserFalsePositiveTest {
         assertEquals(1, calls.size());
         assertEquals("glob", calls.get(0).toolName());
         assertTrue(calls.get(0).paramsJson().contains("pattern"));
+    }
+
+    @Test
+    void topLevelFunctionClosingTagNormalizesLegacyParameters() {
+        List<ToolCall> calls = parse(
+                "<function=file_write><parameter=path>/factory/app.py</parameter>"
+                        + "<parameter=content>print('ok')</parameter></function=file_write>");
+
+        assertEquals(1, calls.size());
+        assertEquals("{\"path\":\"/factory/app.py\",\"content\":\"print('ok')\"}",
+                calls.get(0).paramsJson());
+    }
+
+    @Test
+    void attributeParameterMarkupIsNormalized() {
+        List<ToolCall> calls = parse(
+                "<function=file_write><parameter path=\"/factory/app.py\"><parameter content=\"print('ok')\">"
+                        + "</parameter></function>");
+
+        assertEquals(1, calls.size());
+        assertEquals("{\"path\":\"/factory/app.py\",\"content\":\"print('ok')\"}",
+                calls.get(0).paramsJson());
     }
 
     @Test

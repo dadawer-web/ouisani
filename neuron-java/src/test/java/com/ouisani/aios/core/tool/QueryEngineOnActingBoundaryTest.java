@@ -80,7 +80,7 @@ class QueryEngineOnActingBoundaryTest {
             @Override public String description() { return "stub"; }
             @Override public String inputSchema() { return "{}"; }
             @Override public ToolOutput call(ToolInput i, ToolContext c) { return ToolOutput.ok("stub-ok"); }
-            @Override public boolean readOnly() { return false; }
+            @Override public boolean readOnly() { return "file_read".equals(name); }
         };
     }
 

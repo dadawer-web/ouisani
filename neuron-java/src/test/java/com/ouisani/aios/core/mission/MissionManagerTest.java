@@ -58,4 +58,19 @@ class MissionManagerTest {
         assertEquals(MissionManager.MissionStatus.PLANNED, loaded.status());
         assertEquals("cron", loaded.nextTriggerEvent());
     }
+
+    @Test
+    void staleRuntimeMissionsAreClosedWithoutDeletingHistory() {
+        MissionManager.Mission active = manager.create("Old run", "Running", "Wait", MissionManager.MissionStatus.ACTIVE);
+        manager.attachRun(active.missionId(), "run-old");
+        manager.addApproval(active.missionId(), "approval-old", "Execute", "bash", "target", "run-old", "trace-old");
+
+        int cleaned = manager.reconcileStaleRuntimeState(java.util.Set.of(), System.currentTimeMillis() + 1);
+
+        assertEquals(1, cleaned);
+        MissionManager.Mission reconciled = manager.get(active.missionId()).orElseThrow();
+        assertEquals(MissionManager.MissionStatus.FAILED, reconciled.status());
+        assertTrue(reconciled.pendingApprovals().isEmpty());
+        assertEquals(java.util.List.of("run-old"), reconciled.runIds());
+    }
 }

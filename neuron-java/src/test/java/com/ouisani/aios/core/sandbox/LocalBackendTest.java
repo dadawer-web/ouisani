@@ -1,6 +1,15 @@
 package com.ouisani.aios.core.sandbox;
 
 import com.ouisani.aios.core.VfsManager;
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.ActionGate;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
+import com.ouisani.aios.core.permission.PermissionChecker;
+import com.ouisani.aios.core.permission.PermissionDecision;
+import com.ouisani.aios.core.tool.Tool;
+import com.ouisani.aios.core.tool.ToolContext;
+import com.ouisani.aios.core.tool.ToolInput;
+import com.ouisani.aios.core.tool.ToolOutput;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -10,6 +19,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -60,21 +70,21 @@ class LocalBackendTest {
         Path hostFile = tempDir.resolve("roundtrip.txt");
         String path = hostFile.toString();
 
-        assertTrue(backend.write_file(path, "hello-local-backend"));
+        assertTrue(governedWriteFile(path, "hello-local-backend"));
         assertEquals("hello-local-backend", backend.read_file(path));
     }
 
     @Test
     void writeFileCreatesParentDirectories() throws Exception {
         Path nested = tempDir.resolve("a/b/c/deep.txt");
-        assertTrue(backend.write_file(nested.toString(), "nested-content"));
+        assertTrue(governedWriteFile(nested.toString(), "nested-content"));
         assertEquals("nested-content", Files.readString(nested));
     }
 
     @Test
     void writeFileViaVfsPathRoutesToRegisteredPhysicalWorkspace() throws Exception {
         String vfsPath = VFS_PREFIX + "/agent_1.py";
-        assertTrue(backend.write_file(vfsPath, "print('via-vfs')"));
+        assertTrue(governedWriteFile(vfsPath, "print('via-vfs')"));
 
         // VFS 读取应能拿到
         assertEquals("print('via-vfs')", backend.read_file(vfsPath));
@@ -121,7 +131,7 @@ class LocalBackendTest {
     @Test
     void fileExistsTrueForVfsPath() {
         String vfsPath = VFS_PREFIX + "/vfs_exists.txt";
-        assertTrue(backend.write_file(vfsPath, "x"));
+        assertTrue(governedWriteFile(vfsPath, "x"));
         assertTrue(backend.file_exists(vfsPath));
     }
 
@@ -180,7 +190,7 @@ class LocalBackendTest {
     void deletePathRemovesHostFile() throws Exception {
         Path f = tempDir.resolve("to-delete.txt");
         Files.writeString(f, "bye");
-        assertTrue(backend.delete_path(f.toString()));
+        assertTrue(governedDeletePath(f.toString()));
         assertFalse(Files.exists(f));
     }
 
@@ -201,7 +211,7 @@ class LocalBackendTest {
 
     @Test
     void execShellReturnsZeroExitCodeOnSuccess() {
-        ExecResult result = backend.exec_shell("echo hello-backend", ExecOptions.DEFAULT);
+        ExecResult result = governedExecShell("echo hello-backend", ExecOptions.DEFAULT);
         assertEquals(0, result.exitCode());
         assertTrue(result.output().contains("hello-backend"));
         assertFalse(result.timedOut());
@@ -211,7 +221,7 @@ class LocalBackendTest {
 
     @Test
     void execShellReturnsNonZeroExitCodeOnFailure() {
-        ExecResult result = backend.exec_shell("exit 7", ExecOptions.DEFAULT);
+        ExecResult result = governedExecShell("exit 7", ExecOptions.DEFAULT);
         assertEquals(7, result.exitCode());
         assertFalse(result.success());
     }
@@ -236,7 +246,7 @@ class LocalBackendTest {
         Path physical = tempDir.resolve("translate_me.txt");
         Files.writeString(physical, "translated-content");
 
-        ExecResult result = backend.exec_shell("cat " + VFS_PREFIX + "/translate_me.txt", ExecOptions.DEFAULT);
+        ExecResult result = governedExecShell("cat " + VFS_PREFIX + "/translate_me.txt", ExecOptions.DEFAULT);
         assertEquals(0, result.exitCode());
         assertTrue(result.output().contains("translated-content"),
                 () -> "VFS 路径应被翻译为物理路径，实际输出: " + result.output());
@@ -245,7 +255,7 @@ class LocalBackendTest {
     @Test
     void execShellRespectsWorkingDir() {
         ExecOptions options = ExecOptions.DEFAULT.withWorkingDir(tempDir.toString());
-        ExecResult result = backend.exec_shell("pwd", options);
+        ExecResult result = governedExecShell("pwd", options);
         assertEquals(0, result.exitCode());
         // ProcessBuilder.directory() 会规范化路径；tempDir 可能含软链（如 /tmp → /private/tmp），
         // 因此仅断言路径末段，避免误报。
@@ -256,7 +266,7 @@ class LocalBackendTest {
     @Test
     void execShellInjectsEnvironmentVariables() {
         ExecOptions options = ExecOptions.DEFAULT.withEnv(Map.of("AIOS_TEST_VAR", "injected-123"));
-        ExecResult result = backend.exec_shell("echo $AIOS_TEST_VAR", options);
+        ExecResult result = governedExecShell("echo $AIOS_TEST_VAR", options);
         assertEquals(0, result.exitCode());
         assertTrue(result.output().contains("injected-123"),
                 () -> "环境变量应被注入，实际: " + result.output());
@@ -266,7 +276,7 @@ class LocalBackendTest {
     void execShellEnforcesTimeout() {
         // sleep 5s 但超时设为 1s — 应被强制终止
         ExecOptions options = new ExecOptions(1, null, Map.of(), 0, true);
-        ExecResult result = backend.exec_shell("sleep 5", options);
+        ExecResult result = governedExecShell("sleep 5", options);
         assertTrue(result.timedOut(), () -> "应触发超时，实际 exitCode=" + result.exitCode());
         assertFalse(result.success());
     }
@@ -274,7 +284,7 @@ class LocalBackendTest {
     @Test
     void execShellDefaultConstructorUsesDefaults() {
         // 不传 options 的便捷重载
-        ExecResult result = backend.exec_shell("echo default-options");
+        ExecResult result = governedExecShell("echo default-options", ExecOptions.DEFAULT);
         assertTrue(result.success());
         assertTrue(result.output().contains("default-options"));
     }
@@ -283,7 +293,7 @@ class LocalBackendTest {
     void execShellTruncatesOutputAtMaxOutputLength() {
         // 生成超长输出，maxOutputLength=100 应截断
         ExecOptions options = new ExecOptions(30, null, Map.of(), 100, true);
-        ExecResult result = backend.exec_shell("yes truncated-marker | head -c 5000", options);
+        ExecResult result = governedExecShell("yes truncated-marker | head -c 5000", options);
         assertTrue(result.output().length() <= 200, // 截断后约 100 + 提示语
                 () -> "输出应被截断，实际长度: " + result.output().length());
         assertTrue(result.output().contains("truncated at 100 chars"),
@@ -302,5 +312,119 @@ class LocalBackendTest {
     @Test
     void localBackendIsSingleton() {
         assertSame(LocalBackend.instance(), LocalBackend.instance());
+    }
+
+    /**
+     * Exercise the actual local process implementation through the governed
+     * facade.  Direct BackendBase calls are intentionally no longer a valid
+     * way to start a process.
+     */
+    private ExecResult governedExecShell(String command, ExecOptions options) {
+        AtomicReference<ExecResult> observed = new AtomicReference<>();
+        Tool<ToolInput> shell = new Tool<>() {
+            @Override public String name() { return "local-backend-shell-test"; }
+            @Override public String description() { return "test-only governed shell"; }
+            @Override public String inputSchema() { return "{}"; }
+            @Override public ToolOutput call(ToolInput input, ToolContext context) {
+                ExecResult result = context.backend().exec_shell(command, options);
+                observed.set(result);
+                return result.success()
+                        ? ToolOutput.ok(result.output())
+                        : ToolOutput.fail(result.errorMessage() == null
+                                ? "exit_code_" + result.exitCode() : result.errorMessage());
+            }
+        };
+        ToolInput input = () -> jsonCommand(command);
+        String suffix = Long.toUnsignedString(System.nanoTime(), 36);
+        ActionEnvelope action = ActionEnvelope.forTool(
+                "org-local-backend-test", "workflow-local-backend-test",
+                "run-local-backend-test", "trace-local-backend-test",
+                "agent-local-backend-test", null, null,
+                "node-local-backend-test", 1, shell.name(), "execute",
+                "local-shell", input.toJson(), "action-local-backend-" + suffix,
+                "key-local-backend-" + suffix, "executor-local-backend-test",
+                "policy-local-backend-test", "approval-local-backend-test");
+
+        GovernedToolExecutor.ExecutionResult execution = new GovernedToolExecutor(ActionGate.instance())
+                .execute(action, shell, input,
+                        new ToolContext(action.agentId(), null,
+                                options == null ? null : options.workingDir(), backend),
+                        allowingChecker());
+        ExecResult result = observed.get();
+        return result == null
+                ? ExecResult.error(execution.errorCode() == null
+                        ? "governed_shell_failed" : execution.errorCode())
+                : result;
+    }
+
+    private boolean governedWriteFile(String path, String content) {
+        Tool<ToolInput> writer = new Tool<>() {
+            @Override public String name() { return "local-backend-file-write-test"; }
+            @Override public String description() { return "test-only governed file writer"; }
+            @Override public String inputSchema() { return "{}"; }
+            @Override public ToolOutput call(ToolInput input, ToolContext context) {
+                return context.backend().write_file(path, content)
+                        ? ToolOutput.ok("written") : ToolOutput.fail("file_mutation_denied");
+            }
+        };
+        ToolInput input = () -> "{\"path\":\"" + path.replace("\\", "\\\\")
+                .replace("\"", "\\\"") + "\",\"content_length\":" + content.length() + "}";
+        String suffix = Long.toUnsignedString(System.nanoTime(), 36);
+        ActionEnvelope action = ActionEnvelope.forTool(
+                "org-local-backend-file-test", "workflow-local-backend-file-test",
+                "run-local-backend-file-test", "trace-local-backend-file-test",
+                "agent-local-backend-file-test", null, null,
+                "node-local-backend-file-test", 1, writer.name(), "execute",
+                path, input.toJson(), "action-local-backend-file-" + suffix,
+                "key-local-backend-file-" + suffix,
+                "executor-local-backend-test", "policy-local-backend-test", "approval-local-backend-test");
+        GovernedToolExecutor.ExecutionResult result = new GovernedToolExecutor(ActionGate.instance())
+                .execute(action, writer, input,
+                        new ToolContext(action.agentId(), null, tempDir.toString(), backend),
+                        allowingChecker());
+        return result.success();
+    }
+
+    private boolean governedDeletePath(String path) {
+        Tool<ToolInput> deleter = new Tool<>() {
+            @Override public String name() { return "local-backend-file-delete-test"; }
+            @Override public String description() { return "test-only governed file deleter"; }
+            @Override public String inputSchema() { return "{}"; }
+            @Override public ToolOutput call(ToolInput input, ToolContext context) {
+                return context.backend().delete_path(path)
+                        ? ToolOutput.ok("deleted") : ToolOutput.fail("file_delete_denied");
+            }
+        };
+        ToolInput input = () -> "{\"path\":\"" + path.replace("\\", "\\\\")
+                .replace("\"", "\\\"") + "\"}";
+        String suffix = Long.toUnsignedString(System.nanoTime(), 36);
+        ActionEnvelope action = ActionEnvelope.forTool(
+                "org-local-backend-file-test", "workflow-local-backend-file-test",
+                "run-local-backend-file-test", "trace-local-backend-file-test",
+                "agent-local-backend-file-test", null, null,
+                "node-local-backend-file-test", 1, deleter.name(), "execute",
+                path, input.toJson(), "action-local-backend-delete-" + suffix,
+                "key-local-backend-delete-" + suffix,
+                "executor-local-backend-test", "policy-local-backend-test", "approval-local-backend-test");
+        GovernedToolExecutor.ExecutionResult result = new GovernedToolExecutor(ActionGate.instance())
+                .execute(action, deleter, input,
+                        new ToolContext(action.agentId(), null, tempDir.toString(), backend),
+                        allowingChecker());
+        return result.success();
+    }
+
+    private static String jsonCommand(String command) {
+        String escaped = command.replace("\\", "\\\\").replace("\"", "\\\"");
+        return "{\"command\":\"" + escaped + "\"}";
+    }
+
+    private static PermissionChecker allowingChecker() {
+        return new PermissionChecker() {
+            @Override
+            public <I extends ToolInput> PermissionDecision checkPermission(
+                    Tool<I> tool, I input, ToolContext context) {
+                return PermissionDecision.allow("test fixture", "test");
+            }
+        };
     }
 }

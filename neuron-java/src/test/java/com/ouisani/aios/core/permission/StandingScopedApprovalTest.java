@@ -289,6 +289,26 @@ class StandingScopedApprovalTest {
     }
 
     @Test
+    void checkPermission_windowsPathField_decodesJsonEscapes() {
+        PermissionChecker checker = new PermissionChecker();
+        checker.setMode(PermissionMode.DEFAULT);
+        String target = "C:\\workspace\\draft.json";
+        checker.grantTargetApproval("file_write", target);
+
+        Tool<ToolInput> tool = new Tool<>() {
+            @Override public String name() { return "file_write"; }
+            @Override public String description() { return "stub"; }
+            @Override public String inputSchema() { return "{}"; }
+            @Override public ToolOutput call(ToolInput i, ToolContext c) { return ToolOutput.ok("ok"); }
+            @Override public boolean readOnly() { return false; }
+        };
+        PermissionDecision d = checker.checkPermission(
+                tool, input("{\"path\":\"C:\\\\workspace\\\\draft.json\",\"content\":\"x\"}"), CTX);
+        assertTrue(d.isAllowed(), "JSON 转义的 Windows path 必须与审批 target 保持一致");
+        assertEquals("target_scoped_allow", d.reason());
+    }
+
+    @Test
     void checkPermission_urlField() {
         PermissionChecker checker = new PermissionChecker();
         checker.setMode(PermissionMode.DEFAULT);

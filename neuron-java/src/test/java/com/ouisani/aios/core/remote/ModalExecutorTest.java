@@ -1,16 +1,26 @@
 package com.ouisani.aios.core.remote;
 
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.ActionGate;
+import com.ouisani.aios.core.action.GovernedExecutionToken;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
+import com.ouisani.aios.core.permission.PermissionChecker;
+import com.ouisani.aios.core.permission.PermissionDecision;
+import com.ouisani.aios.core.tool.ToolContext;
+import com.ouisani.aios.core.tool.ToolInput;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.ouisani.aios.core.remote.CommandRunner.CommandResult;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -20,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ModalExecutorTest {
 
     /** 捕获 argv/env/timeout，返回预设结果。 */
-    private static final class CapturingRunner implements CommandRunner {
+    private static final class CapturingRunner implements GovernedCommandRunner {
         List<String> lastCommand;
         Map<String, String> lastEnv;
         File lastWorkingDir;
@@ -36,8 +46,19 @@ class ModalExecutorTest {
             lastTimeout = timeoutSeconds;
             return nextResult;
         }
+
+        @Override
+        public CommandResult runGoverned(List<String> command, Map<String, String> env,
+                                         File workingDir, long timeoutSeconds,
+                                         GovernedExecutionToken token) {
+            if (token == null || !token.consume()) {
+                return new CommandResult(-1, "", "modal_requires_governed_executor", false);
+            }
+            return run(command, env, workingDir, timeoutSeconds);
+        }
     }
 
+    private static final AtomicInteger ACTIONS = new AtomicInteger();
     private final CapturingRunner runner = new CapturingRunner();
     private final ModalExecutor executor = new ModalExecutor(runner);
 
@@ -55,7 +76,7 @@ class ModalExecutorTest {
     @Test
     @DisplayName("argv 含 modal / run / app::fn / --args-json / JSON 串")
     void argvContainsModalRunWithAppFunctionAndArgsJson() {
-        executor.execute(fullModalConfig(), "python train.py", "/work");
+        run(new GovernedModalTool.Input(fullModalConfig(), "python train.py", "/work"));
 
         assertEquals("modal", runner.lastCommand.get(0));
         assertEquals("run", runner.lastCommand.get(1));
@@ -72,7 +93,7 @@ class ModalExecutorTest {
     @Test
     @DisplayName("token 经 env 注入，绝不写命令行（避免 ps aux 泄露）")
     void tokensInjectedViaEnvNotArgv() {
-        executor.execute(fullModalConfig(), "python train.py", "/work");
+        run(new GovernedModalTool.Input(fullModalConfig(), "python train.py", "/work"));
 
         // env 含 3 个 token 字段
         assertEquals("ak-token-id-xyz", runner.lastEnv.get("MODAL_TOKEN_ID"));
@@ -97,7 +118,7 @@ class ModalExecutorTest {
     void exitZero_returnsSuccessWithLastLine() {
         runner.nextResult = CommandResult.ok("log line 1\nlog line 2\nfinal-result");
 
-        RemoteResult r = executor.execute(fullModalConfig(), "python train.py", null);
+        RemoteResult r = run(new GovernedModalTool.Input(fullModalConfig(), "python train.py", null));
 
         assertTrue(r.success());
         assertEquals(0, r.exitCode());
@@ -109,7 +130,7 @@ class ModalExecutorTest {
     void emptyStdout_returnsSuccessWithEmpty() {
         runner.nextResult = CommandResult.ok("");
 
-        RemoteResult r = executor.execute(fullModalConfig(), "python train.py", null);
+        RemoteResult r = run(new GovernedModalTool.Input(fullModalConfig(), "python train.py", null));
 
         assertTrue(r.success());
         assertEquals("", r.stdout());
@@ -122,7 +143,7 @@ class ModalExecutorTest {
     void nonZeroExit_returnsFailure() {
         runner.nextResult = new CommandRunner.CommandResult(1, "partial output", "modal error", false);
 
-        RemoteResult r = executor.execute(fullModalConfig(), "python train.py", null);
+        RemoteResult r = run(new GovernedModalTool.Input(fullModalConfig(), "python train.py", null));
 
         assertFalse(r.success());
         assertEquals(1, r.exitCode());
@@ -135,7 +156,7 @@ class ModalExecutorTest {
     void timeout_returnsTimeoutResult() {
         runner.nextResult = CommandRunner.CommandResult.timeout();
 
-        RemoteResult r = executor.execute(fullModalConfig(), "python train.py", null);
+        RemoteResult r = run(new GovernedModalTool.Input(fullModalConfig(), "python train.py", null));
 
         assertFalse(r.success());
         assertEquals(-1, r.exitCode());
@@ -160,6 +181,11 @@ class ModalExecutorTest {
         assertTrue(r1.errorMessage().contains("config is null"));
         assertTrue(r2.errorMessage().contains("command is empty"));
         assertTrue(r3.errorMessage().contains("command is empty"));
+
+        RemoteResult r4 = executor.execute(cfg, "cmd", null);
+        assertFalse(r4.success());
+        assertTrue(r4.errorMessage().contains("modal_requires_governed_executor"));
+        assertNull(runner.lastCommand);
     }
 
     @Test
@@ -177,12 +203,37 @@ class ModalExecutorTest {
                 "/work/app.py", null, null, null, null,
                 60, null);
 
-        RemoteResult r1 = executor.execute(noApp, "cmd", null);
-        RemoteResult r2 = executor.execute(noFn, "cmd", null);
+        RemoteResult r1 = run(new GovernedModalTool.Input(noApp, "cmd", null));
+        RemoteResult r2 = run(new GovernedModalTool.Input(noFn, "cmd", null));
 
         assertFalse(r1.success());
         assertFalse(r2.success());
         assertTrue(r1.errorMessage().contains("modalAppPath required"));
         assertTrue(r2.errorMessage().contains("modalFunctionName required"));
+    }
+
+    private RemoteResult run(GovernedModalTool.Input input) {
+        String suffix = Integer.toString(ACTIONS.incrementAndGet());
+        ActionEnvelope action = ActionEnvelope.forTool(
+                "org-modal-test", "workflow-modal-test", "run-modal-test", "trace-modal-" + suffix,
+                "agent-modal-test", null, null, "node-modal-test", 1, "modal_command",
+                "execute", "modal://fixture", input.toJson(),
+                "action-modal-" + suffix, "key-modal-" + suffix,
+                "executor-modal-test", null, null);
+        GovernedToolExecutor.ExecutionResult result = new GovernedToolExecutor(ActionGate.instance())
+                .execute(action, new GovernedModalTool(executor), input,
+                        new ToolContext(action.agentId(), null, input.workingDir()), allowingChecker());
+        assertTrue(result.output() instanceof GovernedModalTool.Output);
+        return ((GovernedModalTool.Output) result.output()).result();
+    }
+
+    private static PermissionChecker allowingChecker() {
+        return new PermissionChecker() {
+            @Override
+            public <I extends ToolInput> PermissionDecision checkPermission(
+                    com.ouisani.aios.core.tool.Tool<I> tool, I input, ToolContext context) {
+                return PermissionDecision.allow("modal boundary fixture", "test");
+            }
+        };
     }
 }

@@ -51,6 +51,7 @@ class ModalRestExecutorTest {
     @BeforeEach
     void setUp() throws IOException {
         handlerConfig = new HandlerConfig();
+        HandlerHolder.LAST_REQUEST_BODY = null;
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         port = server.getAddress().getPort();
         server.createContext("/", new StubHandler());
@@ -139,7 +140,7 @@ class ModalRestExecutorTest {
         HandlerHolder.CFG = handlerConfig; // 默认 200 + {"result":"rest-out"}
         handlerConfig.body = "{\"result\":\"rest-out\"}";
 
-        RemoteResult r = executor.execute(configWithTimeout(10), "python train.py", "/work");
+        RemoteResult r = executor.executeTransport(configWithTimeout(10), "python train.py", "/work");
 
         assertTrue(r.success(), "errorMessage=" + r.errorMessage());
         assertEquals("rest-out", r.stdout());
@@ -152,7 +153,7 @@ class ModalRestExecutorTest {
         handlerConfig.status = 500;
         handlerConfig.body = "internal error";
 
-        RemoteResult r = executor.execute(configWithTimeout(10), "python train.py", null);
+        RemoteResult r = executor.executeTransport(configWithTimeout(10), "python train.py", null);
 
         assertFalse(r.success());
         assertEquals(500, r.exitCode());
@@ -166,7 +167,7 @@ class ModalRestExecutorTest {
         handlerConfig.sleepMs = 3000; // 慢响应
         handlerConfig.status = 200;
 
-        RemoteResult r = executor.execute(configWithTimeout(1), "python train.py", null);
+        RemoteResult r = executor.executeTransport(configWithTimeout(1), "python train.py", null);
 
         assertFalse(r.success());
         assertTrue(r.errorMessage().contains("timed out"),
@@ -180,14 +181,14 @@ class ModalRestExecutorTest {
         RemoteExecutorConfig noEndpoint = new RemoteExecutorConfig("modal-rest", null, 22, null, null, null,
                 null, null, 0, 0, 0, null,
                 null, "train", "tid", "tsecret", null, 10L, null);
-        RemoteResult r1 = executor.execute(noEndpoint, "cmd", null);
+        RemoteResult r1 = executor.executeTransport(noEndpoint, "cmd", null);
         assertFalse(r1.success());
         assertTrue(r1.errorMessage().contains("endpoint"));
 
         // 缺 token
         RemoteExecutorConfig noToken = RemoteExecutorConfig.modalRest(
                 "http://127.0.0.1:" + port + "/exec", "train", null, null);
-        RemoteResult r2 = executor.execute(noToken, "cmd", null);
+        RemoteResult r2 = executor.executeTransport(noToken, "cmd", null);
         assertFalse(r2.success());
         assertTrue(r2.errorMessage().contains("modalTokenId"));
     }
@@ -196,6 +197,18 @@ class ModalRestExecutorTest {
     @DisplayName("type 返回 modal-rest")
     void type_returnsModalRest() {
         assertEquals("modal-rest", executor.type());
+    }
+
+    @Test
+    @DisplayName("旧 execute 无治理上下文时 fail-closed，不发 HTTP")
+    void legacyExecuteRequiresGovernanceContext() {
+        HandlerHolder.CFG = handlerConfig;
+        RemoteResult result = executor.execute(configWithTimeout(10), "python train.py", "/work");
+
+        assertFalse(result.success());
+        assertTrue(result.errorMessage().contains("governance context"));
+        assertEquals(null, HandlerHolder.LAST_REQUEST_BODY,
+                "旧兼容入口不得触发远程请求");
     }
 
     @Test

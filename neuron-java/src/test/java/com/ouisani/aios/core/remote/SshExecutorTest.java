@@ -1,5 +1,13 @@
 package com.ouisani.aios.core.remote;
 
+import com.ouisani.aios.core.action.GovernedExecutionToken;
+import com.ouisani.aios.core.action.ActionEnvelope;
+import com.ouisani.aios.core.action.ActionGate;
+import com.ouisani.aios.core.action.GovernedToolExecutor;
+import com.ouisani.aios.core.permission.PermissionChecker;
+import com.ouisani.aios.core.permission.PermissionDecision;
+import com.ouisani.aios.core.tool.ToolContext;
+import com.ouisani.aios.core.tool.ToolInput;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -22,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SshExecutorTest {
 
     /** 捕获传入的命令参数，返回预设结果。 */
-    private static final class CapturingRunner implements CommandRunner {
+    private static final class CapturingRunner implements GovernedCommandRunner {
         final List<String> lastCommand = new java.util.ArrayList<>();
         Map<String, String> lastEnv;
         File lastWorkingDir;
@@ -39,6 +47,16 @@ class SshExecutorTest {
             lastTimeout = timeoutSeconds;
             return nextResult;
         }
+
+        @Override
+        public CommandResult runGoverned(List<String> command, Map<String, String> env,
+                                         File workingDir, long timeoutSeconds,
+                                         GovernedExecutionToken token) {
+            if (token == null || !token.consume()) {
+                return new CommandResult(-1, "", "ssh_requires_governed_executor", false);
+            }
+            return run(command, env, workingDir, timeoutSeconds);
+        }
     }
 
     private final CapturingRunner runner = new CapturingRunner();
@@ -51,7 +69,7 @@ class SshExecutorTest {
     void argvContainsRequiredFlags() {
         RemoteExecutorConfig cfg = RemoteExecutorConfig.ssh("gpu-box", 2222, "researcher", "/home/me/key");
 
-        executor.execute(cfg, "python train.py", "/work");
+        execute(cfg, "python train.py", "/work");
 
         // 前 6 项：ssh -i key -p 2222 -o StrictHostKeyChecking=yes -o BatchMode=yes
         assertEquals("ssh", runner.lastCommand.get(0));
@@ -73,7 +91,7 @@ class SshExecutorTest {
     void defaultPortOmitsPFlag() {
         RemoteExecutorConfig cfg = RemoteExecutorConfig.ssh("host", "user", "/key");
 
-        executor.execute(cfg, "echo hi", null);
+        execute(cfg, "echo hi", null);
 
         assertFalse(runner.lastCommand.contains("-p"),
                 "default port 22 should not add -p: " + runner.lastCommand);
@@ -88,7 +106,7 @@ class SshExecutorTest {
                 null, null, null, null, null,
                 60, null);
 
-        executor.execute(cfg, "ls", null);
+        execute(cfg, "ls", null);
 
         assertTrue(runner.lastCommand.contains("UserKnownHostsFile=/custom/known_hosts"),
                 "should add UserKnownHostsFile option: " + runner.lastCommand);
@@ -99,7 +117,7 @@ class SshExecutorTest {
     void nullKnownHostsPathSkipsOption() {
         RemoteExecutorConfig cfg = RemoteExecutorConfig.ssh("host", "user", "/key");
 
-        executor.execute(cfg, "ls", null);
+        execute(cfg, "ls", null);
 
         assertFalse(runner.lastCommand.stream().anyMatch(s -> s.startsWith("UserKnownHostsFile=")),
                 "null knownHostsPath should not add UserKnownHostsFile: " + runner.lastCommand);
@@ -116,7 +134,7 @@ class SshExecutorTest {
                 null, null, null, null, null,
                 60, Map.of("FOO", "bar", "BAZ", "qux"));
 
-        executor.execute(cfg, "python run.py", "/work");
+        execute(cfg, "python run.py", "/work");
 
         String remoteShell = runner.lastCommand.get(runner.lastCommand.size() - 1);
         assertTrue(remoteShell.contains("export FOO=bar;"), "FOO env should be exported: " + remoteShell);
@@ -133,7 +151,7 @@ class SshExecutorTest {
                 null, null, null, null, null,
                 60, Map.of("SECRET", "p@ss w'ord"));
 
-        executor.execute(cfg, "echo hi", null);
+        execute(cfg, "echo hi", null);
 
         String remoteShell = runner.lastCommand.get(runner.lastCommand.size() - 1);
         // p@ss w'ord 含空格和单引号 → 应该被引号包裹
@@ -152,7 +170,7 @@ class SshExecutorTest {
         runner.nextResult = CommandResult.ok("training complete\n");
         RemoteExecutorConfig cfg = RemoteExecutorConfig.ssh("host", "user", "/key");
 
-        RemoteResult r = executor.execute(cfg, "python train.py", null);
+        RemoteResult r = execute(cfg, "python train.py", null);
 
         assertTrue(r.success());
         assertEquals(0, r.exitCode());
@@ -166,7 +184,7 @@ class SshExecutorTest {
         runner.nextResult = new CommandRunner.CommandResult(127, "", "command not found", false);
         RemoteExecutorConfig cfg = RemoteExecutorConfig.ssh("host", "user", "/key");
 
-        RemoteResult r = executor.execute(cfg, "nonexistent-cmd", null);
+        RemoteResult r = execute(cfg, "nonexistent-cmd", null);
 
         assertFalse(r.success());
         assertEquals(127, r.exitCode());
@@ -180,7 +198,7 @@ class SshExecutorTest {
         runner.nextResult = CommandRunner.CommandResult.timeout();
         RemoteExecutorConfig cfg = RemoteExecutorConfig.ssh("host", "user", "/key");
 
-        RemoteResult r = executor.execute(cfg, "long-running-cmd", null);
+        RemoteResult r = execute(cfg, "long-running-cmd", null);
 
         assertFalse(r.success());
         assertEquals(-1, r.exitCode());
@@ -192,7 +210,7 @@ class SshExecutorTest {
     @Test
     @DisplayName("config=null → configError，不抛异常")
     void nullConfigReturnsConfigError() {
-        RemoteResult r = executor.execute(null, "cmd", null);
+        RemoteResult r = execute(null, "cmd", null);
 
         assertFalse(r.success());
         assertTrue(r.errorMessage().contains("config is null"));
@@ -203,8 +221,8 @@ class SshExecutorTest {
     void emptyCommandReturnsConfigError() {
         RemoteExecutorConfig cfg = RemoteExecutorConfig.ssh("host", "user", "/key");
 
-        RemoteResult r1 = executor.execute(cfg, null, null);
-        RemoteResult r2 = executor.execute(cfg, "   ", null);
+        RemoteResult r1 = execute(cfg, null, null);
+        RemoteResult r2 = execute(cfg, "   ", null);
 
         assertFalse(r1.success());
         assertFalse(r2.success());
@@ -223,7 +241,7 @@ class SshExecutorTest {
     void nullWorkingDirSkipsCd() {
         RemoteExecutorConfig cfg = RemoteExecutorConfig.ssh("host", "user", "/key");
 
-        executor.execute(cfg, "ls", null);
+        execute(cfg, "ls", null);
 
         String remoteShell = runner.lastCommand.get(runner.lastCommand.size() - 1);
         assertFalse(remoteShell.contains("cd "),
@@ -240,7 +258,7 @@ class SshExecutorTest {
                 null, null, null, null, null,
                 60, null);
 
-        executor.execute(cfg, "ls", "/explicit-wd");
+        execute(cfg, "ls", "/explicit-wd");
 
         String remoteShell = runner.lastCommand.get(runner.lastCommand.size() - 1);
         assertTrue(remoteShell.contains("cd /explicit-wd"),
@@ -258,7 +276,7 @@ class SshExecutorTest {
                 null, null, null, null, null,
                 60, null);
 
-        executor.execute(cfg, "ls", null);
+        execute(cfg, "ls", null);
 
         String remoteShell = runner.lastCommand.get(runner.lastCommand.size() - 1);
         assertTrue(remoteShell.contains("cd /config-default-wd"),
@@ -274,8 +292,34 @@ class SshExecutorTest {
                 null, null, null, null, null,
                 42, null);
 
-        executor.execute(cfg, "ls", null);
+        execute(cfg, "ls", null);
 
         assertEquals(42, runner.lastTimeout);
+    }
+
+    private RemoteResult execute(RemoteExecutorConfig config, String command, String workingDir) {
+        GovernedSshTool.Input input = new GovernedSshTool.Input(config, command, workingDir);
+        String suffix = Integer.toString(Math.abs(System.identityHashCode(input)));
+        ActionEnvelope action = ActionEnvelope.forTool(
+                "org-ssh-test", "workflow-ssh-test", "run-ssh-test", "trace-ssh-" + suffix,
+                "agent-ssh-test", null, "delegation-ssh-test", "node-ssh-test", 1,
+                "ssh_command", "execute", "ssh://test", input.toJson(),
+                "action-ssh-" + suffix, "key-ssh-" + suffix, "executor-ssh-test",
+                "policy-ssh-test", "approval-ssh-test");
+        GovernedToolExecutor.ExecutionResult result = new GovernedToolExecutor(ActionGate.instance())
+                .execute(action, new GovernedSshTool(executor), input,
+                        new ToolContext(action.agentId(), null, workingDir), allowingChecker());
+        assertTrue(result.output() instanceof GovernedSshTool.Output);
+        return ((GovernedSshTool.Output) result.output()).result();
+    }
+
+    private static PermissionChecker allowingChecker() {
+        return new PermissionChecker() {
+            @Override
+            public <I extends ToolInput> PermissionDecision checkPermission(
+                    com.ouisani.aios.core.tool.Tool<I> tool, I input, ToolContext context) {
+                return PermissionDecision.allow("ssh test fixture", "test");
+            }
+        };
     }
 }

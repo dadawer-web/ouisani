@@ -2,11 +2,14 @@ package com.ouisani.aios.core.action;
 
 import com.ouisani.aios.core.permission.PermissionChecker;
 import com.ouisani.aios.core.recovery.RecoveryAuthorizationManager;
+import com.ouisani.aios.core.permission.SafetyCheckResult;
 import com.ouisani.aios.core.tool.Tool;
 import com.ouisani.aios.core.tool.ToolContext;
 import com.ouisani.aios.core.tool.ToolInput;
 import com.ouisani.aios.core.tool.ToolOutput;
 import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -87,5 +90,32 @@ class ActionGateTest {
 
         assertEquals(ActionGate.Decision.DENY, result.decision());
         assertTrue(result.reason().startsWith("recovery_reauthorization_required:"));
+    }
+
+    @Test
+    void approvalWithoutSubscriberDeniesAndDoesNotExecuteDangerousAction() {
+        AtomicInteger executions = new AtomicInteger();
+        Tool<ToolInput> approvalRequiredTool = new Tool<>() {
+            @Override public String name() { return "dangerous_test_tool"; }
+            @Override public String description() { return "test"; }
+            @Override public String inputSchema() { return "{}"; }
+            @Override public ToolOutput call(ToolInput input, ToolContext context) {
+                executions.incrementAndGet();
+                return ToolOutput.ok("should not execute");
+            }
+            @Override public SafetyCheckResult checkPermissionDetailed(ToolInput input, ToolContext context) {
+                return SafetyCheckResult.safetyAsk("human approval required");
+            }
+        };
+        ActionEnvelope envelope = ActionEnvelope.forTool(
+                "tenant-a", "wf-1", "run-1", "trace-1", "agent-1",
+                null, null, null, 0, "dangerous_test_tool", "execute", "/tmp/a", INPUT.toJson());
+
+        ActionGate.GateResult result = ActionGate.instance().authorize(
+                envelope, approvalRequiredTool, INPUT, new ToolContext("agent-1", null, "/tmp"),
+                new PermissionChecker());
+
+        assertEquals(ActionGate.Decision.DENY, result.decision());
+        assertEquals(0, executions.get(), "无审批消费者时危险动作执行数必须为 0");
     }
 }
