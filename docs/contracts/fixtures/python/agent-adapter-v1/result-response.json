@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "1.0",
+  "messageType": "result.response",
+  "payload": {
+    "requestId": "req-result-001",
+    "runId": "run-alpha",
+    "status": "SUCCEEDED",
+    "summary": "plain text summary is ready",
+    "artifacts": [
+      {
+        "artifactId": "artifact-alpha-001",
+        "mediaType": "text/plain",
+        "locationRef": "resource://space-alpha/artifacts/artifact-alpha-001",
+        "contentDigest": "sha256:0123456789abcdef0123456789abcdef",
+        "size": 128
+      }
+    ],
+    "evidence": [
+      {
+        "evidenceId": "evidence-alpha-001",
+        "kind": "ADAPTER_RESULT",
+        "digest": "sha256:abcdef0123456789abcdef0123456789"
+      }
+    ],
+    "usage": { "inputTokens": 0, "outputTokens": 0, "cost": null, "currency": null },
+    "budget": { "usedActions": 0, "actionLimit": 1 },
+    "traceId": "trace-alpha-003"
+  }
+}

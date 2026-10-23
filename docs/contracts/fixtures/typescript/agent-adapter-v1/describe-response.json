@@ -1,0 +1,39 @@
+{
+  "schemaVersion": "1.0",
+  "messageType": "describe.response",
+  "payload": {
+    "requestId": "req-describe-001",
+    "executorId": "executor-reference",
+    "adapterType": "reference-http",
+    "protocolVersion": "1.0",
+    "capabilities": [
+      {
+        "capabilityId": "text.extract",
+        "schemaVersion": "1.0",
+        "operations": ["start", "events", "result"]
+      }
+    ],
+    "flags": ["EVENTS", "CANCEL"],
+    "limits": {
+      "maxConcurrentRuns": 2,
+      "maxEventBatch": 100,
+      "maxBudgetMillis": 300000
+    },
+    "semantics": {
+      "start": { "timeoutMillis": 30000, "retryMode": "SAFE_ONLY", "maxAttempts": 2, "backoffMillis": 250, "idempotent": true, "supportsCancellation": true },
+      "events": { "timeoutMillis": 10000, "retryMode": "BOUNDED", "maxAttempts": 3, "backoffMillis": 250, "idempotent": true, "supportsCancellation": true, "maxEventBatch": 100 },
+      "cancel": { "timeoutMillis": 10000, "retryMode": "SAFE_ONLY", "maxAttempts": 2, "backoffMillis": 250, "idempotent": true, "supportsCancellation": false },
+      "checkpoint": { "timeoutMillis": 30000, "retryMode": "NEVER", "maxAttempts": 1, "backoffMillis": 0, "idempotent": true, "supportsCancellation": false },
+      "resume": { "timeoutMillis": 30000, "retryMode": "NEVER", "maxAttempts": 1, "backoffMillis": 0, "idempotent": true, "supportsCancellation": false },
+      "result": { "timeoutMillis": 10000, "retryMode": "BOUNDED", "maxAttempts": 3, "backoffMillis": 250, "idempotent": true, "supportsCancellation": true },
+      "health": { "timeoutMillis": 2000, "retryMode": "BOUNDED", "maxAttempts": 2, "backoffMillis": 100, "idempotent": true, "supportsCancellation": false }
+    },
+    "governance": {
+      "declaredLevel": "MANAGED",
+      "verificationStatus": "UNVERIFIED",
+      "verificationMethod": "NONE",
+      "evidenceCodes": ["IDENTITY_BOUND", "EVENTS_OBSERVED", "RESULT_BOUND", "LEASE_ENFORCED", "CANCEL_CONFIRMED"],
+      "evidenceRefs": []
+    }
+  }
+}

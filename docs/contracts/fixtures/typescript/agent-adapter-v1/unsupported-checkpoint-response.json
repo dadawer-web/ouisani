@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "1.0",
+  "messageType": "checkpoint.response",
+  "payload": {
+    "requestId": "req-checkpoint-001",
+    "idempotencyKey": "checkpoint-key-001",
+    "runId": "run-alpha",
+    "status": "REJECTED",
+    "capabilitySupported": false,
+    "traceId": "trace-alpha-002",
+    "error": {
+      "code": "UNSUPPORTED_CAPABILITY",
+      "message": "checkpoint is not supported by this adapter",
+      "retryable": false,
+      "traceId": "trace-alpha-002",
+      "details": { "operation": "checkpoint" }
+    }
+  }
+}

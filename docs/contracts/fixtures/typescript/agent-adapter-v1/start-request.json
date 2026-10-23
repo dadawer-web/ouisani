@@ -1,0 +1,41 @@
+{
+  "schemaVersion": "1.0",
+  "messageType": "start.request",
+  "payload": {
+    "requestId": "req-start-001",
+    "idempotencyKey": "start-key-001",
+    "organizationId": "org-alpha",
+    "runId": "run-alpha",
+    "nodeId": "node-alpha",
+    "agentProfileId": "profile-alpha",
+    "agentInstanceId": "instance-alpha",
+    "executorId": "executor-reference",
+    "assignment": {
+      "assignmentId": "assignment-alpha",
+      "agentProfileId": "profile-alpha",
+      "roleId": "role-reader",
+      "executorId": "executor-reference",
+      "priority": 1
+    },
+    "lease": {
+      "leaseId": "lease-alpha",
+      "runId": "run-alpha",
+      "issuedAt": "2026-08-29T00:00:00Z",
+      "expiresAt": "2026-08-29T01:00:00Z",
+      "status": "ACTIVE"
+    },
+    "budget": {
+      "maxDurationMillis": 30000,
+      "maxActions": 1,
+      "maxOutputBytes": 1048576
+    },
+    "resourceScope": {
+      "resourceSpaceId": "space-alpha",
+      "policySetId": "policy-alpha",
+      "policyVersion": 1,
+      "permissions": ["resource.read"]
+    },
+    "inputs": { "goal": "extract a plain text summary" },
+    "requestedAt": "2026-08-29T00:00:01Z"
+  }
+}
