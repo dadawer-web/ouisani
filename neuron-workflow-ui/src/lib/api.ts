@@ -303,6 +303,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
 
 export const apiClient = createApiClient({
   baseUrl: AIOS_API_URL,
+  defaultTimeoutMs: 65_000,
   getSession: getAuthSession,
   ensureCookieSession: true,
   onAuthFailure: clearAuthSession,

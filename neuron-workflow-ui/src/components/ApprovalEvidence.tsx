@@ -156,7 +156,7 @@ function ApprovalList({ runId }: { readonly runId: string | undefined }) {
         setNotice("已允许一次；决定已记录，但尚未收到执行结果，请检查 Evidence。");
       } else {
         const execution = decided.execution;
-        setNotice(`允许一次已消费 · 执行 ${execution.status} · ${execution.code}${execution.resultId ? ` · Result ${execution.resultId}` : ""}`);
+        setNotice(`允许一次已消费 · 执行 ${execution.status} · ${execution.code}${execution.resultId ? ` · Result ${execution.resultId}` : ""}${execution.summary ? ` · ${execution.summary}` : ""}`);
       }
       refresh();
     } catch (reason) {

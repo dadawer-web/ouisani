@@ -224,6 +224,12 @@ public final class AdapterExecutionService {
             return remember(command, ExecutionResult.rejected(actionDelegation.reasonCode(),
                     "delegation does not authorize this ActionRequest"));
         }
+        RunApplicationService.CommandResult bound = runs.bindAction(
+                new RunApplicationService.ActionBinding(command.organizationId(),
+                        command.runId(), command.nodeId(), identity, action.actionDigest()));
+        if (bound.outcome() == RunApplicationService.Outcome.REJECTED) {
+            return remember(command, ExecutionResult.rejected(bound.reasonCode(), bound.message()));
+        }
         if (!isReadOnly(action)) {
             PendingAction pendingAction = requestApproval(command, decision, action);
             if (pendingAction == null) {

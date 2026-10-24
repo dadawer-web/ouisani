@@ -160,6 +160,30 @@ function StartRunForm() {
   );
 }
 
+const SCENARIO_PRESETS = [
+  {
+    id: "compliance-research",
+    label: "📊 政策合规与多源研究合成",
+    sourceFile: "docs/ai-governance-compliance-2026.md",
+    resourceTarget: "reports/compliance-governance-report.md",
+    taskPrompt: "读取 2026 AI 治理合规条例与企业数据资产清单，识别跨境数据流转与未授权智能体调用风险，输出合规差距评估与跨部门整改报告。",
+  },
+  {
+    id: "ops-incident",
+    label: "🚨 分布式运维故障诊断与预案",
+    sourceFile: "ops/cluster-incident-telemetry.log",
+    resourceTarget: "reports/incident-remediation-runbook.md",
+    taskPrompt: "读取核心集群 P99 延迟飙升与连接池耗尽遥测告警日志，定位级联超时传播链，输出应急止血降级指令与韧性加固预案。",
+  },
+  {
+    id: "rd-security",
+    label: "🛡️ 软件研发与安全漏洞修复",
+    sourceFile: "src/WebhookSignatureVerifier.java",
+    resourceTarget: "reports/webhook-security-patch.md",
+    taskPrompt: "审计支付回调签名校验器的时序侧信道与重放攻击漏洞，输出安全漏洞评估、恒定时间比较修复代码与回归准则。",
+  },
+] as const;
+
 function GovernedActionPanel({
   run,
   node,
@@ -169,13 +193,41 @@ function GovernedActionPanel({
   readonly node: RunNode;
   readonly onSubmitted: () => void;
 }) {
-  const [delegatorAgentInstanceId, setDelegatorAgentInstanceId] = useState("");
-  const [capability, setCapability] = useState("");
-  const [resourceGrant, setResourceGrant] = useState("");
-  const [ttlSeconds, setTtlSeconds] = useState("300");
+  const peerAgentInstanceId = useMemo(
+    () => run.nodes.find((candidate) => candidate.agentInstanceId && candidate.agentInstanceId !== node.agentInstanceId)?.agentInstanceId ?? "",
+    [run.nodes, node.agentInstanceId],
+  );
+  const defaultCapability = node.executorId === "executor-local-builtin"
+    ? "cap-local-builtin-read"
+    : "cap-local-http-write";
+
+  const [domainScenario, setDomainScenario] = useState<string>(SCENARIO_PRESETS[0].id);
+  const [delegatorAgentInstanceId, setDelegatorAgentInstanceId] = useState(peerAgentInstanceId);
+  const [capability, setCapability] = useState(defaultCapability);
+  const [sourceFile, setSourceFile] = useState<string>(SCENARIO_PRESETS[0].sourceFile);
+  const [resourceGrant, setResourceGrant] = useState<string>(SCENARIO_PRESETS[0].resourceTarget);
+  const [taskPrompt, setTaskPrompt] = useState<string>(SCENARIO_PRESETS[0].taskPrompt);
+  const [readOnlyMode, setReadOnlyMode] = useState<"false" | "true">("false");
+  const [ttlSeconds, setTtlSeconds] = useState("600");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<NodeExecutionResult | null>(null);
+
+  useEffect(() => {
+    if (!delegatorAgentInstanceId && peerAgentInstanceId) {
+      setDelegatorAgentInstanceId(peerAgentInstanceId);
+    }
+  }, [delegatorAgentInstanceId, peerAgentInstanceId]);
+
+  function applyScenarioPreset(presetId: string) {
+    const preset = SCENARIO_PRESETS.find((item) => item.id === presetId);
+    setDomainScenario(presetId);
+    if (preset) {
+      setSourceFile(preset.sourceFile);
+      setResourceGrant(preset.resourceTarget);
+      setTaskPrompt(preset.taskPrompt);
+    }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -202,6 +254,7 @@ function GovernedActionPanel({
       ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const delegationId = `delegation-${run.runId}-${node.nodeId}-${suffix}`;
     try {
+      const resourceGrants = Array.from(new Set([grant, "write-result", "inspect", "read", "file_read"]));
       await createRootDelegation({
         runId: run.runId,
         organizationId: run.organizationId,
@@ -210,8 +263,8 @@ function GovernedActionPanel({
         delegateeAgentInstanceId: node.agentInstanceId,
         resourceSpaceId: run.resourceSpaceId,
         capabilities: [requestedCapability],
-        resourceGrants: [grant],
-        maxActions: 1,
+        resourceGrants,
+        maxActions: 2,
         ttlSeconds: ttl,
         reason: "CONTROL_CENTER_EXPLICIT_ROOT_DELEGATION",
       });
@@ -221,10 +274,16 @@ function GovernedActionPanel({
         nodeId: node.nodeId,
         agentInstanceId: node.agentInstanceId,
         delegationId,
-        inputs: { readOnly: "false", resourceTarget: grant },
+        inputs: {
+          readOnly: readOnlyMode,
+          resourceTarget: grant,
+          sourceFile: sourceFile.trim(),
+          taskPrompt: taskPrompt.trim(),
+          domainScenario,
+        },
         permissions: [requestedCapability],
         maxDurationSeconds: Math.min(ttl, 3_600),
-        maxActions: 1,
+        maxActions: 2,
         maxOutputBytes: 1_000_000,
         approvalTtlSeconds: ttl,
       }, `node-execute-${run.runId}-${node.nodeId}-${suffix}`);
@@ -239,19 +298,59 @@ function GovernedActionPanel({
 
   return (
     <form className="mt-3 rounded-lg border border-primary/25 bg-primary-container/10 p-3" onSubmit={(event) => void submit(event)} data-testid={`governed-action-panel-${node.nodeId}`}>
-      <div className="text-xs font-semibold text-on-surface">受治理 Action 执行</div>
-      <div className="mt-1 text-[11px] leading-relaxed text-outline">必须由操作者明确提供根委派。服务端会再次校验身份、Capability、Resource、Policy、Approval、digest 和 Action Ledger；缺失任何一项均拒绝。</div>
-      <div className="mt-3 grid gap-2 sm:grid-cols-3">
-        <label className="text-[11px] text-outline">Delegator AgentInstance<input className="field mt-1 w-full font-mono" value={delegatorAgentInstanceId} onChange={(event) => setDelegatorAgentInstanceId(event.target.value)} placeholder="instance-..." required /></label>
-        <label className="text-[11px] text-outline">Capability<input className="field mt-1 w-full font-mono" value={capability} onChange={(event) => setCapability(event.target.value)} placeholder="capability-id" required /></label>
-        <label className="text-[11px] text-outline">Resource grant / target<input className="field mt-1 w-full font-mono" value={resourceGrant} onChange={(event) => setResourceGrant(event.target.value)} placeholder="path-or-resource-ref" required /></label>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-semibold text-on-surface">受治理多场景任务执行 (Real LLM + ResourceSpace + ActionGate)</div>
+        <div className="flex flex-wrap gap-1.5">
+          {SCENARIO_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => applyScenarioPreset(preset.id)}
+              className={cn(
+                "rounded-md border px-2 py-1 text-[11px] transition-colors",
+                domainScenario === preset.id
+                  ? "border-primary bg-primary text-on-primary font-semibold"
+                  : "border-outline-variant/30 bg-surface text-on-surface hover:bg-surface-container-high",
+              )}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
       </div>
+      <div className="mt-1 text-[11px] leading-relaxed text-outline">支持政策合规研究合成、分布式运维故障研判、软件安全审查及自定义指令。执行器将读取 ResourceSpace 真实文件并调用大模型生成产物；写操作默认进入 ALLOW_ONCE 审批门禁，批准后落盘并执行 SHA-256 证据核验。</div>
+      <div className="mt-3 grid gap-2 sm:grid-cols-3">
+        <label className="text-[11px] text-outline">Delegator AgentInstance（根委派方）<input className="field mt-1 w-full font-mono" value={delegatorAgentInstanceId} onChange={(event) => setDelegatorAgentInstanceId(event.target.value)} placeholder="instance-..." required /></label>
+        <label className="text-[11px] text-outline">Capability<input className="field mt-1 w-full font-mono" value={capability} onChange={(event) => setCapability(event.target.value)} placeholder="cap-local-http-write" required /></label>
+        <label className="text-[11px] text-outline">治理模式<select className="field mt-1 w-full" value={readOnlyMode} onChange={(event) => setReadOnlyMode(event.target.value as "false" | "true")}><option value="false">受控写入 (write-result · 需 ALLOW_ONCE 审批)</option><option value="true">只读研判 (inspect · 自动策略放行)</option></select></label>
+      </div>
+      <div className="mt-2 grid gap-2 sm:grid-cols-2">
+        <label className="text-[11px] text-outline">ResourceSpace 输入源文件<input className="field mt-1 w-full font-mono" value={sourceFile} onChange={(event) => setSourceFile(event.target.value)} placeholder="docs/ai-governance-compliance-2026.md" /></label>
+        <label className="text-[11px] text-outline">Resource grant / 目标输出产物路径<input className="field mt-1 w-full font-mono" value={resourceGrant} onChange={(event) => setResourceGrant(event.target.value)} placeholder="reports/compliance-governance-report.md" required /></label>
+      </div>
+      <label className="mt-2 block text-[11px] text-outline">大模型任务指令 (Mission Prompt)<textarea className="field mt-1 w-full font-sans text-xs" rows={2} value={taskPrompt} onChange={(event) => setTaskPrompt(event.target.value)} placeholder="输入任意领域研判、规划、合规审查或代码修复任务指令…" /></label>
       <div className="mt-2 flex flex-wrap items-end gap-2">
         <label className="text-[11px] text-outline">TTL 秒<input className="field mt-1 w-28" type="number" min="1" max="3600" value={ttlSeconds} onChange={(event) => setTtlSeconds(event.target.value)} /></label>
-        <button className="console-action bg-primary text-on-primary" type="submit" disabled={submitting}>{submitting ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <ShieldAlert className="h-3.5 w-3.5" />}签发根委派并执行</button>
+        <button className="console-action bg-primary text-on-primary" type="submit" disabled={submitting}>{submitting ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <ShieldAlert className="h-3.5 w-3.5" />}{submitting ? "正在调用大模型研判并生成受控 Action…" : "签发根委派并执行真实大模型任务"}</button>
       </div>
       {error && <div className="mt-2 text-xs text-error" role="alert">{error}</div>}
-      {result && <div className={cn("mt-2 text-xs", result.status === "COMPLETED" ? "text-tertiary" : "text-on-surface")} role="status">执行状态：{result.status} · {result.code}{result.resultId ? ` · Result ${result.resultId}` : ""}{result.decisionId ? ` · Approval ${result.decisionId}` : ""}</div>}
+      {result && (
+        <div className={cn("mt-3 rounded-lg border p-3 text-xs", result.status === "COMPLETED" ? "border-tertiary/30 bg-tertiary-container/10 text-tertiary" : "border-primary/30 bg-surface text-on-surface")} role="status">
+          <div className="font-semibold">执行状态：{result.status} · {result.code}{result.resultId ? ` · Result ${result.resultId}` : ""}{result.decisionId ? ` · Approval ${result.decisionId}` : ""}</div>
+          {result.summary && <div className="mt-1 text-on-surface">{result.summary}</div>}
+          {result.status === "WAITING_APPROVAL" && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span className="text-[11px] text-outline">大模型已完成输入文件研判并锁定候选产物摘要 (actionDigest)，写盘动作已被 ActionGate 拦截挂起。</span>
+              <Link className="console-action bg-primary text-on-primary" to={`/runs/${encodeURIComponent(run.runId)}/approvals`}>前往审批门禁放行 (ALLOW_ONCE)</Link>
+            </div>
+          )}
+          {result.status === "COMPLETED" && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Link className="console-action bg-tertiary text-on-Primary" to={`/runs/${encodeURIComponent(run.runId)}/evidence`}>查看 SHA-256 验证证据 (Evidence)</Link>
+            </div>
+          )}
+        </div>
+      )}
     </form>
   );
 }

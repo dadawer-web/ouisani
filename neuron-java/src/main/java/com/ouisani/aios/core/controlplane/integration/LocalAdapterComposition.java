@@ -77,7 +77,7 @@ public final class LocalAdapterComposition {
                     new HttpAgentAdapter.SecretRef(config.localHttpAdapterSecretRef()), secretResolver,
                     List.of(inspect), GovernanceLevel.MANAGED,
                     new AgentAdapter.AdapterLimits(4, 64, 3_600_000L),
-                    Duration.ofSeconds(2), Duration.ofSeconds(10), Duration.ofMinutes(10), 1);
+                    Duration.ofSeconds(2), Duration.ofSeconds(60), Duration.ofMinutes(10), 1);
             composition.mountAdapter(http);
             registerAndActivate(composition, http);
             HttpExternalStatusPort statusPort = new HttpExternalStatusPort(

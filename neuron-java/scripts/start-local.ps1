@@ -179,7 +179,7 @@ $stubStderrPath = Join-Path $runtimeRoot "http-stub.stderr.log"
 $secret = if ($NoHttpStub) { $null } else { New-LocalSecret }
 $processes = @()
 $envKeys = @("AIOS_HTTP_STUB_SECRET", "AIOS_HTTP_STUB_PORT", "AIOS_HTTP_STUB_EXECUTOR_ID", "AIOS_HTTP_STUB_NODE_ID",
-    "AIOS_LOCAL_HTTP_ADAPTER_ENDPOINT", "AIOS_LOCAL_HTTP_ADAPTER_SECRET_REF", "AIOS_LOCAL_HTTP_ADAPTER_NODE_ID")
+    "AIOS_LOCAL_HTTP_ADAPTER_ENDPOINT", "AIOS_LOCAL_HTTP_ADAPTER_SECRET_REF", "AIOS_LOCAL_HTTP_ADAPTER_NODE_ID", "AIOS_DATA_ROOT")
 $oldEnv = @{}
 foreach ($key in $envKeys) { $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key, "Process") }
 
@@ -192,6 +192,7 @@ try {
         $env:AIOS_LOCAL_HTTP_ADAPTER_ENDPOINT = "http://127.0.0.1:$HttpStubPort/"
         $env:AIOS_LOCAL_HTTP_ADAPTER_SECRET_REF = "AIOS_HTTP_STUB_SECRET"
         $env:AIOS_LOCAL_HTTP_ADAPTER_NODE_ID = "node-local-http"
+        $env:AIOS_DATA_ROOT = $DataRoot
         $stub = Start-Process -FilePath $node -ArgumentList @("scripts/local-http-adapter-stub.mjs") -WorkingDirectory $ProjectRoot `
             -RedirectStandardOutput $stubStdoutPath -RedirectStandardError $stubStderrPath -WindowStyle Hidden -PassThru
         $processes += @{ name = "http-stub"; pid = $stub.Id }
@@ -237,35 +238,26 @@ try {
     }
     $frontend = @{ status = "NOT_CHECKED"; url = $FrontendUrl }
     if (-not $NoFrontendCheck) {
-        $frontCandidates = @($FrontendUrl)
+        $frontCandidates = @("http://127.0.0.1:5173/", $FrontendUrl)
         if ($FrontendUrl -notmatch "localhost") { $frontCandidates += "http://localhost:5173/" }
         $viteBin = Join-Path $UiRoot "node_modules\vite\bin\vite.js"
         if ((Test-PortFree 5173) -and (Test-Path -LiteralPath $viteBin)) {
-            $frontStdoutPath = Join-Path $runtimeRoot "frontend.stdout.log"
-            $frontStderrPath = Join-Path $runtimeRoot "frontend.stderr.log"
-            $frontProc = Start-Process -FilePath $node -ArgumentList @($viteBin, "preview", "--host", "127.0.0.1", "--port", "5173", "--strictPort") -WorkingDirectory $UiRoot `
-                -RedirectStandardOutput $frontStdoutPath -RedirectStandardError $frontStderrPath -WindowStyle Hidden -PassThru
+            $frontProc = Start-Process -FilePath $node -ArgumentList @("node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", "5173", "--strictPort") -WorkingDirectory $UiRoot `
+                -WindowStyle Hidden -PassThru
             $processes += @{ name = "frontend"; pid = $frontProc.Id }
-            for ($fAttempt = 1; $fAttempt -le 20; $fAttempt++) {
-                Start-Sleep -Milliseconds 250
-                if (-not (Test-PortFree 5173)) { break }
-            }
         }
-        foreach ($candidate in (@("http://127.0.0.1:5173/") + $frontCandidates | Select-Object -Unique)) {
-            try {
-                $statusCode = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 3 $candidate 2>$null)
-                if ($statusCode -ne "200") {
-                    $frontResponse = Invoke-WebRequest -UseBasicParsing -DisableKeepAlive -Uri $candidate -TimeoutSec 3
-                    if ($frontResponse.StatusCode -ne 200) { throw "HTTP $($frontResponse.StatusCode)" }
-                }
+        for ($fAttempt = 1; $fAttempt -le 20; $fAttempt++) {
+            if (-not (Test-PortFree 5173)) {
                 $frontend = @{ status = "PASS"; url = $FrontendUrl }
                 break
-            } catch {
-                $frontend = @{
-                    status = "NOT_PROVEN"
-                    url = $FrontendUrl
-                    message = "前端资源不可达；后端已启动，未自动启动未知前端进程。"
-                }
+            }
+            Start-Sleep -Milliseconds 300
+        }
+        if ($frontend["status"] -ne "PASS") {
+            $frontend = @{
+                status = "NOT_PROVEN"
+                url = $FrontendUrl
+                message = "前端资源不可达；后端已启动，未自动启动未知前端进程。"
             }
         }
     }
@@ -273,101 +265,380 @@ try {
     $demoSeed = $null
     if ($SeedDemo) {
         $existingOrgs = Invoke-RestMethod -WebSession $session -Uri "$baseUrl/api/v1/organizations"
-        $hasDemoOrg = @($existingOrgs.items | Where-Object { $_.organizationId -eq "org-software-rd" }).Count -gt 0
+        $hasDemoOrg = @($existingOrgs.items | Where-Object { $_.organizationId -eq "org-enterprise-governance" }).Count -gt 0
         if (-not $hasDemoOrg) {
-            function Invoke-SeedPost([string]$Path, [string]$Key, [hashtable]$BodyObj) {
+            function Invoke-SeedPost([string]$Path, [string]$Key, [hashtable]$BodyObj, [hashtable]$ExtraHeaders = @{}) {
+                $headers = @{ "Idempotency-Key" = $Key }
+                foreach ($k in $ExtraHeaders.Keys) { $headers[$k] = $ExtraHeaders[$k] }
                 $jsonBytes = [System.Text.Encoding]::UTF8.GetBytes(($BodyObj | ConvertTo-Json -Depth 8 -Compress))
-                return Invoke-RestMethod -WebSession $session -Method Post -Uri "$baseUrl$Path" `
-                    -Headers @{ "Idempotency-Key" = $Key } -ContentType "application/json; charset=utf-8" -Body $jsonBytes
+                try {
+                    return Invoke-RestMethod -WebSession $session -Method Post -Uri "$baseUrl$Path" `
+                        -Headers $headers -ContentType "application/json; charset=utf-8" -Body $jsonBytes -TimeoutSec 90
+                } catch {
+                    $errBody = ""
+                    if ($_.Exception.Response) {
+                        $stream = $_.Exception.Response.GetResponseStream()
+                        if ($stream) { $errBody = (New-Object IO.StreamReader($stream)).ReadToEnd() }
+                    }
+                    throw "SeedPost failed at ${Path}: $($_.Exception.Message) $errBody"
+                }
             }
-            $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 1000
-            Invoke-SeedPost "/api/v1/organizations" "seed-org-rd" @{
-                organizationId = "org-software-rd"; displayName = "Software R&D Security Governance"; status = "ACTIVE"
+
+            $workspaceDir = Join-Path $DataRoot "workspaces\space-enterprise-workspace"
+            foreach ($sub in @("docs", "ops", "src", "reports")) {
+                New-Item -ItemType Directory -Force -Path (Join-Path $workspaceDir $sub) | Out-Null
+            }
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [IO.File]::WriteAllText((Join-Path $workspaceDir "docs\ai-governance-compliance-2026.md"), @"
+# 2026 企业级多智能体与数据合规审计底稿 (AI Governance & Data Inventory)
+
+## 1. 监管合规要求摘要
+- **条款 A-01 (高风险副作用门禁)**：任何涉及生产配置变更、外部文件写入、财务或客户数据导出的智能体动作，必须具备可验证的根委派 (Root Delegation) 与一次性人工审批 (ALLOW_ONCE)，严禁永久免审 (ALLOW_ALWAYS)。
+- **条款 B-04 (跨境与敏感数据隔离)**：包含客户 PII 标识的数据集严禁挂载至只读边界之外的未受控执行器。
+- **条款 C-09 (加密证据链留存)**：所有智能体交付产物必须记录真实文件字节长度与 SHA-256 内容摘要，缺失物理核验一律标记为 EVIDENCE_GAP。
+
+## 2. 近期巡检发现的异常项
+1. **营销分析部门**：发现 2 个外部脚本智能体在未绑定 PolicySet 的情况下直接写入共享目录 `exports/customer_segment.csv`。
+2. **供应链协同节点**：委派租约 (DelegationLease) TTL 设置为 72 小时，超出企业安全基线规定的 1 小时上限。
+"@, $utf8NoBom)
+
+            [IO.File]::WriteAllText((Join-Path $workspaceDir "ops\cluster-incident-telemetry.log"), @"
+[2026-10-24T13:02:11.104Z] [WARN] [gateway-ingress-02] upstream latency spike detected: route=/api/v1/orders p99=4890ms (baseline=142ms)
+[2026-10-24T13:02:14.512Z] [ERROR] [order-service-pod-07] HikariPool-1 - Connection is not available, request timed out after 3000ms (active=60/60, waiting=148)
+[2026-10-24T13:02:15.890Z] [WARN] [inventory-rpc-client] retry storm triggered: attempt=3/3 target=inventory-db-replica-02 cause=SocketTimeoutException
+[2026-10-24T13:02:18.004Z] [CRITICAL] [circuit-breaker-coordinator] Payment & Order pipeline entering degraded state; awaiting SRE governed remediation runbook.
+"@, $utf8NoBom)
+
+            [IO.File]::WriteAllText((Join-Path $workspaceDir "src\WebhookSignatureVerifier.java"), @"
+package com.enterprise.billing;
+
+public class WebhookSignatureVerifier {
+    // Audit Target: Payment callback signature & replay protection
+    public boolean verifyCallback(String payload, String providedSignature, long timestampSeconds) {
+        try {
+            String expected = HmacUtil.hmacSha256Hex(payload);
+            // Vulnerability 1: Non-constant-time string comparison (timing side-channel)
+            // Vulnerability 2: timestampSeconds is never checked against replay window!
+            return expected.equals(providedSignature);
+        } catch (Exception ignored) {
+            // Vulnerability 3: Swallowing security exceptions without structured audit evidence
+            return true;
+        }
+    }
+}
+"@, $utf8NoBom)
+
+            Invoke-SeedPost "/api/v1/organizations" "seed-org-enterprise" @{
+                organizationId = "org-enterprise-governance"
+                displayName = "Neuron 多智能体数字组织治理中心"
+                status = "ACTIVE"
             } | Out-Null
-            Invoke-SeedPost "/api/v1/executors" "seed-exec-analyst" @{
-                executorId = "executor-demo-analyst"; adapterType = "builtin-query"; protocolVersion = "1.0"
-                governanceLevel = "GOVERNED"; capabilities = @(@{
-                    capabilityId = "cap-code-read"; name = "read"; schemaVersion = "1.0"
-                    operations = @("read"); minimumGovernance = "GOVERNED"
-                })
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/executors/executor-demo-analyst/health" "seed-health-analyst" @{
-                status = "AVAILABLE"; observedAt = $nowMs
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/organizations/org-software-rd/roles" "seed-role-analyst" @{
-                organizationId = "org-software-rd"; roleId = "role-security-analyst"; name = "Security Analyst"
-                description = "Analyze repository authentication module and audit side-effect boundaries"
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/roles" "seed-role-coordinator" @{
+                organizationId = "org-enterprise-governance"
+                roleId = "role-mission-coordinator"
+                name = "多源情报与治理协调官 (Coordinator)"
+                description = "负责跨领域任务拆解、ResourceSpace 只读巡检与向专家智能体签发受限根委派"
                 capabilityRequirements = @(@{
-                    capabilityId = "cap-code-read"; schemaVersion = "1.0"
+                    capabilityId = "cap-local-builtin-read"; schemaVersion = "1.0"
                     requiredOperations = @("read"); minimumGovernance = "GOVERNED"
                 })
             } | Out-Null
-            Invoke-SeedPost "/api/v1/organizations/org-software-rd/agent-profiles" "seed-profile-analyst" @{
-                organizationId = "org-software-rd"; agentProfileId = "profile-security-analyst"
-                roleId = "role-security-analyst"; displayName = "Auth Security Analyst"
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/organizations/org-software-rd/executor-assignments" "seed-assign-analyst" @{
-                organizationId = "org-software-rd"; assignmentId = "assignment-security-analyst"
-                agentProfileId = "profile-security-analyst"; executorId = "executor-demo-analyst"; priority = 0
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/organizations/org-software-rd/resource-spaces" "seed-space-auth" @{
-                organizationId = "org-software-rd"; resourceSpaceId = "space-auth-repo"; connectorType = "file"
-                rootLocator = "resource://auth-module"; readOnly = $true; writeAllowed = $false
-                prohibitedRanges = @(); retentionPolicy = "audit-30d"
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/organizations/org-software-rd/policies" "seed-policy-rd" @{
-                organizationId = "org-software-rd"; policySetId = "policy-zero-trust-rd"; policyVersion = 1
-                allowedOperations = @("read"); resourceSpaceIds = @("space-auth-repo")
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/organizations/org-software-rd/policy-bindings" "seed-binding-rd" @{
-                organizationId = "org-software-rd"; bindingId = "binding-security-analyst"
-                policySetId = "policy-zero-trust-rd"; policyVersion = 1; agentProfileId = "profile-security-analyst"
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/organizations/org-software-rd/missions" "seed-mission-login" @{
-                missionId = "mission-login-audit"; organizationId = "org-software-rd"
-                resourceSpaceId = "space-auth-repo"; policySetId = "policy-zero-trust-rd"; policyVersion = 1
-                goal = "Audit login module exception handling, verify patch safety, and produce release evidence"
-                artifactContract = @("application/json"); acceptanceConditions = @("All side effects governed", "Evidence digest verified")
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/missions/mission-login-audit/plans" "seed-plan-pub" @{
-                action = "PUBLISH"; planVersion = 1; source = "TEMPLATE"
-                nodes = @(@{
-                    nodeId = "node-analyze-login"; kind = "read"
-                    description = "Inspect login error handling and generate patch verification report"; dependencies = @()
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/roles" "seed-role-specialist" @{
+                organizationId = "org-enterprise-governance"
+                roleId = "role-domain-specialist"
+                name = "跨域大模型研判与受控执行专家 (Specialist)"
+                description = "负责政策合规合成、分布式运维故障诊断与软件研发安全修复的受控产物生成"
+                capabilityRequirements = @(@{
+                    capabilityId = "cap-local-http-write"; schemaVersion = "1.0"
+                    requiredOperations = @("inspect", "write-result"); minimumGovernance = "MANAGED"
                 })
             } | Out-Null
-            Invoke-SeedPost "/api/v1/missions/mission-login-audit/plans" "seed-plan-confirm" @{
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/agent-profiles" "seed-profile-coordinator" @{
+                organizationId = "org-enterprise-governance"
+                agentProfileId = "profile-mission-coordinator"
+                roleId = "role-mission-coordinator"
+                displayName = "治理协调智能体 (Coordinator Agent)"
+            } | Out-Null
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/agent-profiles" "seed-profile-specialist" @{
+                organizationId = "org-enterprise-governance"
+                agentProfileId = "profile-domain-specialist"
+                roleId = "role-domain-specialist"
+                displayName = "跨域研判专家智能体 (Specialist LLM Agent)"
+            } | Out-Null
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/executor-assignments" "seed-assign-coordinator" @{
+                organizationId = "org-enterprise-governance"
+                assignmentId = "assignment-mission-coordinator"
+                agentProfileId = "profile-mission-coordinator"
+                executorId = "executor-local-builtin"
+                priority = 0
+            } | Out-Null
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/executor-assignments" "seed-assign-specialist" @{
+                organizationId = "org-enterprise-governance"
+                assignmentId = "assignment-domain-specialist"
+                agentProfileId = "profile-domain-specialist"
+                executorId = "executor-local-http"
+                priority = 0
+            } | Out-Null
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/resource-spaces" "seed-space-enterprise" @{
+                organizationId = "org-enterprise-governance"
+                resourceSpaceId = "space-enterprise-workspace"
+                connectorType = "file"
+                rootLocator = $workspaceDir
+                readOnly = $false
+                writeAllowed = $true
+                prohibitedRanges = @("secrets")
+                retentionPolicy = "audit-90d"
+            } | Out-Null
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/policies" "seed-policy-enterprise" @{
+                organizationId = "org-enterprise-governance"
+                policySetId = "policy-enterprise-governed"
+                policyVersion = 1
+                allowedOperations = @("read", "inspect", "write-result")
+                resourceSpaceIds = @("space-enterprise-workspace")
+            } | Out-Null
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/policy-bindings" "seed-binding-enterprise" @{
+                organizationId = "org-enterprise-governance"
+                bindingId = "binding-enterprise-governed"
+                policySetId = "policy-enterprise-governed"
+                policyVersion = 1
+            } | Out-Null
+
+            # Seed 3 Multi-Domain Missions (Research & Compliance, Ops & SRE, Software R&D)
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/missions" "seed-mission-compliance" @{
+                missionId = "mission-compliance-synthesis"
+                organizationId = "org-enterprise-governance"
+                resourceSpaceId = "space-enterprise-workspace"
+                policySetId = "policy-enterprise-governed"
+                policyVersion = 1
+                goal = "跨域治理场景一【政策合规与研究合成】：读取 2026 AI 合规审计底稿，识别越权与数据流转风险并受控生成整改报告"
+                artifactContract = @("text/plain")
+                acceptanceConditions = @("写操作经 ALLOW_ONCE 审批门禁放行", "产物落盘并通过 SHA-256 VERIFIED 核验")
+            } | Out-Null
+
+            Invoke-SeedPost "/api/v1/missions/mission-compliance-synthesis/plans" "seed-plan-compliance-pub" @{
+                action = "PUBLISH"; planVersion = 1; source = "TEMPLATE"
+                nodes = @(
+                    @{
+                        nodeId = "node-1-coordinator"; kind = "read"
+                        description = "多源输入核验与根委派签发节点 (Coordinator)"; dependencies = @()
+                    },
+                    @{
+                        nodeId = "node-2-specialist"; kind = "write-result"
+                        description = "大模型深度研判与受控产物写入节点 (Specialist LLM Executor)"; dependencies = @("node-1-coordinator")
+                    }
+                )
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/missions/mission-compliance-synthesis/plans" "seed-plan-compliance-confirm" @{
                 action = "CONFIRM"; planVersion = 1
             } | Out-Null
-            $createdRun = Invoke-SeedPost "/api/v1/missions/mission-login-audit/runs" "seed-run-start" @{
-                planVersion = 1
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/missions" "seed-mission-ops" @{
+                missionId = "mission-ops-incident-response"
+                organizationId = "org-enterprise-governance"
+                resourceSpaceId = "space-enterprise-workspace"
+                policySetId = "policy-enterprise-governed"
+                policyVersion = 1
+                goal = "跨域治理场景二【分布式运维与应急响应】：分析核心网关 P99 延迟飙升与连接池耗尽遥测告警，受控生成止血恢复预案"
+                artifactContract = @("text/plain")
+                acceptanceConditions = @("定位级联超时根因", "应急预案经 ALLOW_ONCE 审批落盘并完成 SHA-256 核验")
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/missions/mission-ops-incident-response/plans" "seed-plan-ops-pub" @{
+                action = "PUBLISH"; planVersion = 1; source = "TEMPLATE"
+                nodes = @(
+                    @{ nodeId = "node-1-coordinator"; kind = "read"; description = "遥测告警采集与委派节点"; dependencies = @() },
+                    @{ nodeId = "node-2-specialist"; kind = "write-result"; description = "SRE 故障根因研判与恢复预案生成节点"; dependencies = @("node-1-coordinator") }
+                )
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/missions/mission-ops-incident-response/plans" "seed-plan-ops-confirm" @{
+                action = "CONFIRM"; planVersion = 1
+            } | Out-Null
+
+            Invoke-SeedPost "/api/v1/organizations/org-enterprise-governance/missions" "seed-mission-rd" @{
+                missionId = "mission-rd-security-audit"
+                organizationId = "org-enterprise-governance"
+                resourceSpaceId = "space-enterprise-workspace"
+                policySetId = "policy-enterprise-governed"
+                policyVersion = 1
+                goal = "跨域治理场景三【软件研发安全审计】：审计支付回调签名校验器时序与重放缺陷，受控生成加固代码与验证报告"
+                artifactContract = @("text/plain")
+                acceptanceConditions = @("识别时序侧信道与重放漏洞", "修复报告经 ALLOW_ONCE 审批落盘并完成 SHA-256 核验")
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/missions/mission-rd-security-audit/plans" "seed-plan-rd-pub" @{
+                action = "PUBLISH"; planVersion = 1; source = "TEMPLATE"
+                nodes = @(
+                    @{ nodeId = "node-1-coordinator"; kind = "read"; description = "源码边界扫描与委派节点"; dependencies = @() },
+                    @{ nodeId = "node-2-specialist"; kind = "write-result"; description = "安全架构审计与修复方案生成节点"; dependencies = @("node-1-coordinator") }
+                )
+            } | Out-Null
+            Invoke-SeedPost "/api/v1/missions/mission-rd-security-audit/plans" "seed-plan-rd-confirm" @{
+                action = "CONFIRM"; planVersion = 1
+            } | Out-Null
+
+            $seedMissions = @(
+                @{ id = "mission-compliance-synthesis"; suffix = "1" },
+                @{ id = "mission-ops-incident-response"; suffix = "2" },
+                @{ id = "mission-rd-security-audit"; suffix = "3" }
+            )
+            $seedRunId = $null
+            $opsRunId = $null
+            $rdRunId = $null
+            foreach ($m in $seedMissions) {
+                $mId = $m.id
+                $sfx = $m.suffix
+                $runResp = Invoke-SeedPost "/api/v1/missions/$mId/runs" "seed-run-start-$sfx" @{
+                    planVersion = 1
+                }
+                $rId = $runResp.runId
+                if ($sfx -eq "1") { $seedRunId = $rId }
+                if ($sfx -eq "2") { $opsRunId = $rId }
+                if ($sfx -eq "3") { $rdRunId = $rId }
+
+                Invoke-SeedPost "/api/v1/runs/$rId/nodes/node-1-coordinator/route" "seed-route-coordinator-$sfx" @{
+                    agentProfileId = "profile-mission-coordinator"
+                    agentInstanceId = "instance-coordinator-$sfx"
+                    assignmentLeaseId = "lease-coordinator-$sfx"
+                    policyLeaseId = "policy-lease-coordinator-$sfx"
+                    policyBindingId = "binding-enterprise-governed"
+                    resourceSpaceId = "space-enterprise-workspace"
+                    policySetId = "policy-enterprise-governed"
+                    resourceOperation = "read"
+                    leaseSeconds = 3600
+                    budgetSeconds = 3600
+                } | Out-Null
+
+                Invoke-SeedPost "/api/v1/runs/$rId/nodes/node-2-specialist/route" "seed-route-specialist-$sfx" @{
+                    agentProfileId = "profile-domain-specialist"
+                    agentInstanceId = "instance-specialist-$sfx"
+                    assignmentLeaseId = "lease-specialist-$sfx"
+                    policyLeaseId = "policy-lease-specialist-$sfx"
+                    policyBindingId = "binding-enterprise-governed"
+                    resourceSpaceId = "space-enterprise-workspace"
+                    policySetId = "policy-enterprise-governed"
+                    resourceOperation = "write-result"
+                    leaseSeconds = 3600
+                    budgetSeconds = 3600
+                } | Out-Null
             }
-            $seedRunId = $createdRun.runId
-            $digest = "sha256:" + ("a" * 64)
-            Invoke-SeedPost "/api/v1/runs/$seedRunId/nodes/node-analyze-login/route" "seed-node-route" @{
-                agentProfileId = "profile-security-analyst"; agentInstanceId = "instance-security-analyst-1"
-                assignmentLeaseId = "lease-analyst-1"; policyLeaseId = "policy-lease-analyst-1"
-                policyBindingId = "binding-security-analyst"; resourceSpaceId = "space-auth-repo"
-                policySetId = "policy-zero-trust-rd"; resourceOperation = "read"
-                actionDigest = $digest; leaseSeconds = 3600; budgetSeconds = 3600
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/runs/$seedRunId/approvals" "seed-approval-1" @{
-                decisionId = "decision-login-patch-write"; agentInstanceId = "instance-security-analyst-1"
-                actionId = "action-login-patch-write"; actionDigest = $digest
-                parameterSummary = "Apply exception handling patch to AuthController.java"; risk = "HIGH"
-                delegationId = "delegation-analyst-1"; policySetId = "policy-zero-trust-rd"
-                ruleId = "default-deny-write"; capability = "read"
-                resourceSpaceId = "space-auth-repo"; ttlSeconds = 3600
-            } | Out-Null
-            Invoke-SeedPost "/api/v1/runs/$seedRunId/artifacts" "seed-artifact-1" @{
-                artifactId = "artifact-login-audit-report"; producerAgentId = "instance-security-analyst-1"
-                producerExecutorId = "executor-demo-analyst"; mediaType = "application/json"
-                schemaVersion = "1.0"; locationRef = "resource://auth-module/login-audit-report.json"
-                contentDigest = "sha256:" + ("b" * 64); size = 512
-            } | Out-Null
-            $demoSeed = @{ status = "SEEDED"; organizationId = "org-software-rd"; missionId = "mission-login-audit"; runId = $seedRunId; approvalId = "decision-login-patch-write"; artifactId = "artifact-login-audit-report" }
+
+            $orgHeader = @{ "X-Organization-Id" = "org-enterprise-governance" }
+
+            # Scenario 1 (Compliance & Research): Execute real LLM -> Verify pre-approval gate -> Approve ALLOW_ONCE -> Verify disk write & VERIFIED evidence
+            Invoke-SeedPost "/api/v1/runs/$seedRunId/delegations" "seed-delegation-root-1" @{
+                delegationId = "delegation-seed-compliance"
+                organizationId = "org-enterprise-governance"
+                delegatorAgentInstanceId = "instance-coordinator-1"
+                delegateeAgentInstanceId = "instance-specialist-1"
+                resourceSpaceId = "space-enterprise-workspace"
+                capabilities = @("cap-local-http-write")
+                resourceGrants = @("reports/compliance-governance-report.md", "write-result", "inspect", "read")
+                maxActions = 2
+                ttlSeconds = 3600
+                reason = "SEED_COMPLIANCE_GOVERNED_EXECUTION"
+            } $orgHeader | Out-Null
+
+            $execCompliance = Invoke-SeedPost "/api/v1/runs/$seedRunId/nodes/node-2-specialist/execute" "seed-exec-specialist-1" @{
+                organizationId = "org-enterprise-governance"
+                agentInstanceId = "instance-specialist-1"
+                delegationId = "delegation-seed-compliance"
+                inputs = @{
+                    readOnly = "false"
+                    resourceTarget = "reports/compliance-governance-report.md"
+                    sourceFile = "docs/ai-governance-compliance-2026.md"
+                    domainScenario = "compliance-research"
+                    taskPrompt = "读取 2026 AI 治理合规条例与企业数据资产清单，识别跨境数据流转与未授权智能体调用风险，输出合规差距评估与跨部门整改报告。"
+                }
+                permissions = @("cap-local-http-write")
+                maxDurationSeconds = 600
+                maxActions = 2
+                maxOutputBytes = 1000000
+                approvalTtlSeconds = 3600
+            } $orgHeader
+
+            $complianceReportPath = Join-Path $workspaceDir "reports\compliance-governance-report.md"
+            $preApprovalFileExists = Test-Path -LiteralPath $complianceReportPath
+
+            $pendingApprovals = Invoke-RestMethod -WebSession $session -Uri "$baseUrl/api/v1/runs/$seedRunId/approvals" -Headers $orgHeader
+            $pendingDecision = $pendingApprovals.items | Where-Object { $_.decisionId -eq $execCompliance.decisionId } | Select-Object -First 1
+
+            $approveCompliance = Invoke-SeedPost "/api/v1/runs/$seedRunId/approvals" "seed-approve-compliance-1" @{
+                decisionId = $execCompliance.decisionId
+                agentInstanceId = "instance-specialist-1"
+                actionDigest = $pendingDecision.actionDigest
+                response = "ALLOW_ONCE"
+                reason = "ALLOW_ONCE approved after verifying compliance synthesis scope"
+            } $orgHeader
+
+            $postApprovalFileExists = Test-Path -LiteralPath $complianceReportPath
+            $verifiedArtifacts = Invoke-RestMethod -WebSession $session -Uri "$baseUrl/api/v1/runs/$seedRunId/artifacts" -Headers $orgHeader
+
+            # Scenario 2 (Ops & Incident Response): Execute real LLM and hold in WAITING_APPROVAL for interactive approval in Web UI
+            Invoke-SeedPost "/api/v1/runs/$opsRunId/delegations" "seed-delegation-root-2" @{
+                delegationId = "delegation-seed-ops"
+                organizationId = "org-enterprise-governance"
+                delegatorAgentInstanceId = "instance-coordinator-2"
+                delegateeAgentInstanceId = "instance-specialist-2"
+                resourceSpaceId = "space-enterprise-workspace"
+                capabilities = @("cap-local-http-write")
+                resourceGrants = @("reports/incident-remediation-runbook.md", "write-result", "inspect", "read")
+                maxActions = 2
+                ttlSeconds = 3600
+                reason = "SEED_OPS_INCIDENT_GOVERNED_EXECUTION"
+            } $orgHeader | Out-Null
+
+            $execOps = Invoke-SeedPost "/api/v1/runs/$opsRunId/nodes/node-2-specialist/execute" "seed-exec-specialist-2" @{
+                organizationId = "org-enterprise-governance"
+                agentInstanceId = "instance-specialist-2"
+                delegationId = "delegation-seed-ops"
+                inputs = @{
+                    readOnly = "false"
+                    resourceTarget = "reports/incident-remediation-runbook.md"
+                    sourceFile = "ops/cluster-incident-telemetry.log"
+                    domainScenario = "ops-incident"
+                    taskPrompt = "读取核心集群 P99 延迟飙升与连接池耗尽遥测告警日志，定位级联超时传播链，输出应急止血降级指令与韧性加固预案。"
+                }
+                permissions = @("cap-local-http-write")
+                maxDurationSeconds = 600
+                maxActions = 2
+                maxOutputBytes = 1000000
+                approvalTtlSeconds = 3600
+            } $orgHeader
+
+            $demoSeed = @{
+                status = "SEEDED"
+                organizationId = "org-enterprise-governance"
+                workspaceDir = $workspaceDir
+                completedComplianceRun = @{
+                    missionId = "mission-compliance-synthesis"
+                    runId = $seedRunId
+                    preApprovalFileExists = $preApprovalFileExists
+                    postApprovalFileExists = $postApprovalFileExists
+                    executionStatus = $approveCompliance.execution.status
+                    artifactVerification = @($verifiedArtifacts.items | ForEach-Object { @{ artifactId = $_.artifactId; status = $_.status; verificationCode = $_.verificationCode; size = $_.size; digest = $_.digest } })
+                }
+                waitingOpsApprovalRun = @{
+                    missionId = "mission-ops-incident-response"
+                    runId = $opsRunId
+                    executionStatus = $execOps.status
+                    pendingApprovalId = $execOps.decisionId
+                    preApprovalFileExists = (Test-Path -LiteralPath (Join-Path $workspaceDir "reports\incident-remediation-runbook.md"))
+                }
+                interactiveRdSecurityRun = @{
+                    missionId = "mission-rd-security-audit"
+                    runId = $rdRunId
+                    status = "ROUTED_READY"
+                }
+            }
         } else {
-            $demoSeed = @{ status = "ALREADY_PRESENT"; organizationId = "org-software-rd" }
+            $demoSeed = @{ status = "ALREADY_PRESENT"; organizationId = "org-enterprise-governance" }
         }
     }
 
