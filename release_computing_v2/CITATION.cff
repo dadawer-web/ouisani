@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this reproducibility bundle or audit dataset, please cite it as below."
+title: "Trust-Boundary Placement and Framing Limits in Self-Healing LLM Agent Recovery Loops (Artifact Bundle v2.2.0)"
+version: "2.2.0"
+date-released: "2026-11-24"
+authors:
+  - family-names: "Xie"
+    given-names: "Mingyuan"
+    affiliation: "School of Information Management, Qingdao University of Technology"
+    email: "202301050622@stu.qut.edu.cn"
+repository-code: "https://github.com/dadawer-web/ouisani"
+license: "MIT"
+identifiers:
+  - type: "doi"
+    value: "10.5281/zenodo.PENDING-UPLOAD"
+    description: "Staged Zenodo archival release bundle (upload e:/ouisani/release_computing_v2/ to mint final DOI)"
+keywords:
+  - "dependable computing"
+  - "self-healing LLM agents"
+  - "prompt injection"
+  - "defense placement"
+  - "error recovery"
+  - "software reliability"

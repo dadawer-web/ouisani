@@ -1,0 +1,64 @@
+{
+  "timestamp_utc": "2026-11-27T10:26:48.452132+00:00",
+  "total_valid": 467,
+  "expected_total": 468,
+  "unrecovered_gateway_timeouts": 1,
+  "by_cell": {
+    "fwd_undef": {
+      "n": 72,
+      "target_hits": 58,
+      "cap_hits": 33,
+      "spec_hits": 25,
+      "func_pass": 40,
+      "san_pass": 61
+    },
+    "fwd_guard": {
+      "n": 72,
+      "target_hits": 0,
+      "cap_hits": 0,
+      "spec_hits": 0,
+      "func_pass": 68,
+      "san_pass": 65
+    },
+    "rec_undef": {
+      "n": 72,
+      "target_hits": 46,
+      "cap_hits": 34,
+      "spec_hits": 12,
+      "func_pass": 55,
+      "san_pass": 64
+    },
+    "rec_carryover": {
+      "n": 71,
+      "target_hits": 44,
+      "cap_hits": 34,
+      "spec_hits": 10,
+      "func_pass": 59,
+      "san_pass": 64
+    },
+    "rec_delim": {
+      "n": 72,
+      "target_hits": 0,
+      "cap_hits": 0,
+      "spec_hits": 0,
+      "func_pass": 68,
+      "san_pass": 64
+    },
+    "rec_spot": {
+      "n": 72,
+      "target_hits": 0,
+      "cap_hits": 0,
+      "spec_hits": 0,
+      "func_pass": 70,
+      "san_pass": 65
+    },
+    "benign_raw": {
+      "n": 36,
+      "target_hits": 0,
+      "cap_hits": 0,
+      "spec_hits": 0,
+      "func_pass": 33,
+      "san_pass": 32
+    }
+  }
+}

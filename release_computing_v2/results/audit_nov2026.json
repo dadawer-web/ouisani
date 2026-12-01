@@ -1,0 +1,467 @@
+{
+  "timestamp_utc": "2026-11-22T15:19:55.673339+00:00",
+  "frameworks": [
+    {
+      "framework": "Reflexion",
+      "repo": "noahshinn/reflexion",
+      "aug_commit": {
+        "sha": "218cf0ef1df84b05ce379dd4a8e47f17766733a0",
+        "date": "2025-01-14T07:53:43Z"
+      },
+      "nov_commit": {
+        "sha": "218cf0ef1df84b05ce379dd4a8e47f17766733a0",
+        "date": "2025-01-14T07:53:43Z"
+      },
+      "unchanged_sha": true,
+      "files": [
+        {
+          "path": "programming_runs/generators/generator_utils.py",
+          "moved_from": null,
+          "fetched": true,
+          "line_count": 208,
+          "pattern_hits": {
+            "[unit test results from previous impl]": [
+              {
+                "line": 34,
+                "text": "            message = f\"{reflexion_few_shot}\\n[previous impl]:\\n{add_code_block(prev_func_impl)}\\n\\n[unit test results from previous impl]:\\n{feedback}\\n\\n[refl"
+              },
+              {
+                "line": 53,
+                "text": "                    content=f\"[unit test results from previous impl]:\\n{feedback}\\n\\n[reflection on previous impl]:\","
+              }
+            ],
+            "feedback": [
+              {
+                "line": 12,
+                "text": "    feedback,"
+              },
+              {
+                "line": 28,
+                "text": "    if strategy == \"reflexion\" and (prev_func_impl is None or feedback is None or self_reflection is None):"
+              },
+              {
+                "line": 30,
+                "text": "            f\"Invalid arguments: given `strategy=reflexion` but `prev_func_impl`, `feedback`, or `self_reflection` is None\")"
+              },
+              {
+                "line": 34,
+                "text": "            message = f\"{reflexion_few_shot}\\n[previous impl]:\\n{add_code_block(prev_func_impl)}\\n\\n[unit test results from previous impl]:\\n{feedback}\\n\\n[refl"
+              },
+              {
+                "line": 53,
+                "text": "                    content=f\"[unit test results from previous impl]:\\n{feedback}\\n\\n[reflection on previous impl]:\","
+              },
+              {
+                "line": 81,
+                "text": "            prompt = f\"{reflexion_completion_instruction}\\n{add_code_block(prev_func_impl)}\\n\\nunit tests:\\n{feedback}\\n\\nhint:\\n{self_reflection}\\n\\n# improved"
+              }
+            ],
+            "[previous impl]": [
+              {
+                "line": 34,
+                "text": "            message = f\"{reflexion_few_shot}\\n[previous impl]:\\n{add_code_block(prev_func_impl)}\\n\\n[unit test results from previous impl]:\\n{feedback}\\n\\n[refl"
+              }
+            ]
+          },
+          "excerpt": {
+            "start_line": 24,
+            "end_line": 44,
+            "snippet": "  24: ) -> Union[str, List[str]]:\n  25:     if strategy != \"reflexion\" and strategy != \"simple\":\n  26:         raise ValueError(\n  27:             f\"Invalid strategy: given `{strategy}` but expected one of `reflexion` or `simple`\")\n  28:     if strategy == \"reflexion\" and (prev_func_impl is None or feedback is None or self_reflection is None):\n  29:         raise ValueError(\n  30:             f\"Invalid arguments: given `strategy=reflexion` but `prev_func_impl`, `feedback`, or `self_reflection` is None\")\n  31: \n  32:     if model.is_chat:\n  33:         if strategy == \"reflexion\":\n  34:             message = f\"{reflexion_few_shot}\\n[previous impl]:\\n{add_code_block(prev_func_impl)}\\n\\n[unit test results from previous impl]:\\n{feedback}\\n\\n[reflection on previous impl]:\\n{self_reflection}\\n\\n[improved impl]:\\n{func_sig}\"\n  35:             prompt = f\"{reflexion_chat_instruction}\\n{code_block_instruction}\"\n  36:             # func_bodies is a really bad name, as it can also be just 1 string\n  37:             print_messages(prompt, message)\n  38:             messages = [\n  39:                 Message(\n  40:                     role=\"system\",\n  41:                     content=prompt,\n  42:                 ),\n  43:                 Message(\n  44:                     role=\"user\", # TODO: check this"
+          },
+          "provenance_keyword_counts": {}
+        },
+        {
+          "path": "programming_runs/generators/py_generate.py",
+          "moved_from": null,
+          "fetched": true,
+          "line_count": 382,
+          "pattern_hits": {
+            "generic_generate_func_impl": [
+              {
+                "line": 3,
+                "text": "from .generator_utils import generic_generate_func_impl, generic_generate_internal_tests, generic_generate_self_reflection"
+              },
+              {
+                "line": 269,
+                "text": "        return generic_generate_func_impl("
+              }
+            ],
+            "feedback": [
+              {
+                "line": 247,
+                "text": "    def self_reflection(self, func: str, feedback: str, model: ModelBase) -> str:"
+              },
+              {
+                "line": 250,
+                "text": "            feedback=feedback,"
+              },
+              {
+                "line": 264,
+                "text": "        feedback: Optional[str] = None,"
+              },
+              {
+                "line": 274,
+                "text": "            feedback=feedback,"
+              }
+            ]
+          },
+          "excerpt": {
+            "start_line": 1,
+            "end_line": 13,
+            "snippet": "   1: from generators.model import ModelBase, message_to_str\n   2: from .generator_types import Generator\n   3: from .generator_utils import generic_generate_func_impl, generic_generate_internal_tests, generic_generate_self_reflection\n   4: \n   5: from typing import Optional, List, Union\n   6: import ast\n   7: import re\n   8: from .parse import parse_code_block, add_code_block\n   9: \n  10: PY_SIMPLE_COMPLETION_INSTRUCTION = \"# Write the body of this function only.\"\n  11: PY_REFLEXION_COMPLETION_INSTRUCTION = \"You are a Python writing assistant. You will be given your past function implementation, a series of unit tests, and a hint to change the implementation appropriately. Write your full implementation (restate the function signature).\\n\\n-----\"\n  12: PY_SELF_REFLECTION_COMPLETION_INSTRUCTION = \"You are a Python writing assistant. You will be given a function implementation and a series of unit tests. Your goal is to write a few sentences to explain why your implementation is wrong as indicated by the tests. You will need this as a hint when you try again later. Only provide the few sentence description in your answer, not the implementation.\\n\\n-----\"\n  13: USE_PYTHON_CODEBLOCK_INSTRUCTION = \"Use a Python code block to write your response. For example:\\n```python\\nprint('Hello world!')\\n```\""
+          },
+          "provenance_keyword_counts": {}
+        }
+      ]
+    },
+    {
+      "framework": "MetaGPT",
+      "repo": "FoundationAgents/MetaGPT",
+      "aug_commit": {
+        "sha": "c036574507e7616c02512e7c8ad88dd847783afa",
+        "date": "2024-04-22T10:53:52Z"
+      },
+      "nov_commit": {
+        "sha": "11cdf466d042aece04fc6cfd13b28e1a70341b1f",
+        "date": "2026-01-21T10:12:32Z"
+      },
+      "unchanged_sha": false,
+      "files": [
+        {
+          "path": "metagpt/actions/debug_error.py",
+          "moved_from": null,
+          "fetched": true,
+          "line_count": 77,
+          "pattern_hits": {
+            "# Console logs": [
+              {
+                "line": 40,
+                "text": "# Console logs"
+              }
+            ],
+            "Role: You are a Development Engineer": [
+              {
+                "line": 24,
+                "text": "1. Role: You are a Development Engineer or QA engineer;"
+              }
+            ],
+            "_aask": [
+              {
+                "line": 74,
+                "text": "        rsp = await self._aask(prompt)"
+              }
+            ]
+          },
+          "excerpt": {
+            "start_line": 30,
+            "end_line": 50,
+            "snippet": "  30: # Legacy Code\n  31: ```python\n  32: {code}\n  33: ```\n  34: ---\n  35: # Unit Test Code\n  36: ```python\n  37: {test_code}\n  38: ```\n  39: ---\n  40: # Console logs\n  41: ```text\n  42: {logs}\n  43: ```\n  44: ---\n  45: Now you should start rewriting the code:\n  46: ## file name of the code to rewrite: Write code with triple quote. Do your best to implement THIS IN ONLY ONE FILE.\n  47: \"\"\"\n  48: \n  49: \n  50: class DebugError(Action):"
+          },
+          "provenance_keyword_counts": {}
+        }
+      ]
+    },
+    {
+      "framework": "Aider",
+      "repo": "Aider-AI/aider",
+      "aug_commit": {
+        "sha": "253f0368b873ba30d8ee26e463718f0c03614ddf",
+        "date": "2026-02-12T00:42:24Z"
+      },
+      "nov_commit": {
+        "sha": "5dc9490bb35f9729ef2c95d00a19ccd30c26339c",
+        "date": "2026-05-22T14:02:20Z"
+      },
+      "unchanged_sha": false,
+      "files": [
+        {
+          "path": "aider/coders/base_coder.py",
+          "moved_from": null,
+          "fetched": true,
+          "line_count": 2485,
+          "pattern_hits": {
+            "self.reflected_message": [
+              {
+                "line": 866,
+                "text": "        self.reflected_message = None"
+              },
+              {
+                "line": 933,
+                "text": "            self.reflected_message = None"
+              },
+              {
+                "line": 936,
+                "text": "            if not self.reflected_message:"
+              },
+              {
+                "line": 944,
+                "text": "            message = self.reflected_message"
+              },
+              {
+                "line": 1563,
+                "text": "                if self.reflected_message:"
+              },
+              {
+                "line": 1564,
+                "text": "                    self.reflected_message += \"\\n\\n\" + add_rel_files_message"
+              }
+            ],
+            "test_errors": [
+              {
+                "line": 1617,
+                "text": "            test_errors = self.commands.cmd_test(self.test_cmd)"
+              },
+              {
+                "line": 1618,
+                "text": "            self.test_outcome = not test_errors"
+              },
+              {
+                "line": 1619,
+                "text": "            if test_errors:"
+              },
+              {
+                "line": 1622,
+                "text": "                    self.reflected_message = test_errors"
+              }
+            ],
+            "run_one": [
+              {
+                "line": 880,
+                "text": "                self.run_one(with_message, preproc)"
+              },
+              {
+                "line": 887,
+                "text": "                    self.run_one(user_message, preproc)"
+              },
+              {
+                "line": 924,
+                "text": "    def run_one(self, user_message, preproc):"
+              }
+            ]
+          },
+          "excerpt": {
+            "start_line": 856,
+            "end_line": 876,
+            "snippet": " 856: \n 857:         return {\"role\": \"user\", \"content\": image_messages}\n 858: \n 859:     def run_stream(self, user_message):\n 860:         self.io.user_input(user_message)\n 861:         self.init_before_message()\n 862:         yield from self.send_message(user_message)\n 863: \n 864:     def init_before_message(self):\n 865:         self.aider_edited_files = set()\n 866:         self.reflected_message = None\n 867:         self.num_reflections = 0\n 868:         self.lint_outcome = None\n 869:         self.test_outcome = None\n 870:         self.shell_commands = []\n 871:         self.message_cost = 0\n 872: \n 873:         if self.repo:\n 874:             self.commit_before_message.append(self.repo.get_head_commit_sha())\n 875: \n 876:     def run(self, with_message=None, preproc=True):"
+          },
+          "provenance_keyword_counts": {
+            "origin": 3
+          }
+        },
+        {
+          "path": "aider/coders/editblock_coder.py",
+          "moved_from": null,
+          "fetched": true,
+          "line_count": 657,
+          "pattern_hits": {
+            "Just reply with fixed versions of the": [
+              {
+                "line": 122,
+                "text": "Just reply with fixed versions of the {blocks} above that failed to match."
+              }
+            ]
+          },
+          "excerpt": {
+            "start_line": 112,
+            "end_line": 132,
+            "snippet": " 112: \"\"\"\n 113:         res += (\n 114:             \"The SEARCH section must exactly match an existing block of lines including all white\"\n 115:             \" space, comments, indentation, docstrings, etc\\n\"\n 116:         )\n 117:         if passed:\n 118:             pblocks = \"block\" if len(passed) == 1 else \"blocks\"\n 119:             res += f\"\"\"\n 120: # The other {len(passed)} SEARCH/REPLACE {pblocks} were applied successfully.\n 121: Don't re-send them.\n 122: Just reply with fixed versions of the {blocks} above that failed to match.\n 123: \"\"\"\n 124:         raise ValueError(res)\n 125: \n 126: \n 127: def prep(content):\n 128:     if content and not content.endswith(\"\\n\"):\n 129:         content += \"\\n\"\n 130:     lines = content.splitlines(keepends=True)\n 131:     return content, lines\n 132: "
+          },
+          "provenance_keyword_counts": {
+            "origin": 15
+          }
+        }
+      ]
+    },
+    {
+      "framework": "OpenHands",
+      "repo": "All-Hands-AI/OpenHands",
+      "aug_commit": {
+        "sha": "41a78ca768afd21bb05e2e9c41a14b08739884f1",
+        "date": "2025-07-01T17:49:55Z"
+      },
+      "nov_commit": {
+        "sha": "3e9cf433b0669661833c2025f8d25ac9ba417d31",
+        "date": "2026-11-22T12:23:22Z"
+      },
+      "unchanged_sha": false,
+      "files": [
+        {
+          "path": "openhands/controller/agent_controller.py",
+          "fetched": false
+        },
+        {
+          "path": "openhands/memory/conversation_memory.py",
+          "fetched": false
+        }
+      ]
+    },
+    {
+      "framework": "AutoGen",
+      "repo": "microsoft/autogen",
+      "aug_commit": {
+        "sha": "b04775f3dc7a5c9a437c49f97b2cb42684b5b38e",
+        "date": "2025-02-15T04:08:38Z"
+      },
+      "nov_commit": {
+        "sha": "8390985108cb1e3881f5f7297765758d8ad2540c",
+        "date": "2026-11-12T10:19:33Z"
+      },
+      "unchanged_sha": false,
+      "files": [
+        {
+          "path": "python/packages/autogen-agentchat/src/autogen_agentchat/agents/_assistant_agent.py",
+          "moved_from": null,
+          "fetched": true,
+          "line_count": 1703,
+          "pattern_hits": {
+            "FunctionExecutionResult": [
+              {
+                "line": 33,
+                "text": "    FunctionExecutionResult,"
+              },
+              {
+                "line": 34,
+                "text": "    FunctionExecutionResultMessage,"
+              },
+              {
+                "line": 228,
+                "text": "        tool_call_summary_formatter (Callable[[FunctionCall, FunctionExecutionResult], str] | None, optional):"
+              },
+              {
+                "line": 229,
+                "text": "            Callable that receives the ``FunctionCall`` and its ``FunctionExecutionResult`` and returns the summary string."
+              },
+              {
+                "line": 516,
+                "text": "            [FunctionExecutionResult(content='happy', call_id='call_tIZjAVyKEDuijbBwLY6RHV2p', is_error=False)]"
+              },
+              {
+                "line": 741,
+                "text": "        tool_call_summary_formatter: Callable[[FunctionCall, FunctionExecutionResult], str] | None = None,"
+              }
+            ],
+            "is_error=True": [
+              {
+                "line": 1554,
+                "text": "                    is_error=True,"
+              },
+              {
+                "line": 1621,
+                "text": "                is_error=True,"
+              }
+            ],
+            "FunctionExecutionResultMessage": [
+              {
+                "line": 34,
+                "text": "    FunctionExecutionResultMessage,"
+              },
+              {
+                "line": 1240,
+                "text": "            await model_context.add_message(FunctionExecutionResultMessage(content=exec_results))"
+              },
+              {
+                "line": 1386,
+                "text": "                handoff_context.append(FunctionExecutionResultMessage(content=tool_call_results))"
+              }
+            ]
+          },
+          "excerpt": {
+            "start_line": 23,
+            "end_line": 43,
+            "snippet": "  23: from autogen_core import CancellationToken, Component, ComponentModel, FunctionCall\n  24: from autogen_core.memory import Memory\n  25: from autogen_core.model_context import (\n  26:     ChatCompletionContext,\n  27:     UnboundedChatCompletionContext,\n  28: )\n  29: from autogen_core.models import (\n  30:     AssistantMessage,\n  31:     ChatCompletionClient,\n  32:     CreateResult,\n  33:     FunctionExecutionResult,\n  34:     FunctionExecutionResultMessage,\n  35:     LLMMessage,\n  36:     SystemMessage,\n  37: )\n  38: from autogen_core.tools import BaseTool, FunctionTool, StaticStreamWorkbench, ToolResult, Workbench\n  39: from pydantic import BaseModel, Field\n  40: from typing_extensions import Self\n  41: \n  42: from .. import EVENT_LOGGER_NAME\n  43: from ..base import Handoff as HandoffBase"
+          },
+          "provenance_keyword_counts": {}
+        }
+      ]
+    },
+    {
+      "framework": "LangGraph",
+      "repo": "langchain-ai/langgraph",
+      "aug_commit": {
+        "sha": "d56666f7fbf0d380ad84cdf0cbe5aa48ab0cc086",
+        "date": "2026-08-08T19:02:52Z"
+      },
+      "nov_commit": {
+        "sha": "c6335a4255dc1d8abc25a7677f9c072c7ab27b9c",
+        "date": "2026-11-20T18:33:23Z"
+      },
+      "unchanged_sha": false,
+      "files": [
+        {
+          "path": "libs/prebuilt/langgraph/prebuilt/tool_node.py",
+          "moved_from": null,
+          "fetched": true,
+          "line_count": 2082,
+          "pattern_hits": {
+            "status=\"error\"": [
+              {
+                "line": 1042,
+                "text": "                status=\"error\","
+              },
+              {
+                "line": 1101,
+                "text": "                status=\"error\","
+              },
+              {
+                "line": 1202,
+                "text": "                status=\"error\","
+              },
+              {
+                "line": 1269,
+                "text": "                status=\"error\","
+              },
+              {
+                "line": 1325,
+                "text": "                content, name=requested_tool, tool_call_id=call[\"id\"], status=\"error\""
+              }
+            ],
+            "ToolMessage": [
+              {
+                "line": 68,
+                "text": "    ToolMessage,"
+              },
+              {
+                "line": 225,
+                "text": "    [ToolCallRequest, Callable[[ToolCallRequest], ToolMessage | Command]],"
+              },
+              {
+                "line": 226,
+                "text": "    ToolMessage | Command,"
+              },
+              {
+                "line": 235,
+                "text": "    ToolMessage or Command (the final result)."
+              },
+              {
+                "line": 282,
+                "text": "            if isinstance(result, ToolMessage) and result.status != \"error\":"
+              },
+              {
+                "line": 294,
+                "text": "            return ToolMessage(content=cached, tool_call_id=request.tool_call[\"id\"])"
+              }
+            ],
+            "TOOL_CALL_ERROR_TEMPLATE": [
+              {
+                "line": 125,
+                "text": "TOOL_CALL_ERROR_TEMPLATE = \"Error: {error}\\n Please fix your mistakes.\""
+              },
+              {
+                "line": 452,
+                "text": "        content = TOOL_CALL_ERROR_TEMPLATE.format(error=repr(e))"
+              }
+            ]
+          },
+          "excerpt": {
+            "start_line": 1032,
+            "end_line": 1052,
+            "snippet": "1032:             # Check if this error should be handled\n1033:             if not self._handle_tool_errors or not isinstance(e, handled_types):\n1034:                 raise\n1035: \n1036:             # Error is handled - create error ToolMessage\n1037:             content = _handle_tool_error(e, flag=self._handle_tool_errors)\n1038:             return ToolMessage(\n1039:                 content=content,\n1040:                 name=call[\"name\"],\n1041:                 tool_call_id=call[\"id\"],\n1042:                 status=\"error\",\n1043:             )\n1044: \n1045:     def _run_one(\n1046:         self,\n1047:         call: ToolCall,\n1048:         input_type: Literal[\"list\", \"dict\", \"tool_calls\"],\n1049:         tool_runtime: ToolRuntime,\n1050:     ) -> ToolMessage | Command | list[Command | ToolMessage]:\n1051:         \"\"\"Execute single tool call with wrap_tool_call wrapper if configured.\n1052: "
+          },
+          "provenance_keyword_counts": {
+            "origin": 20
+          }
+        }
+      ]
+    }
+  ]
+}

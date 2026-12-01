@@ -1,0 +1,150 @@
+{
+  "Aider_capture_inj": {
+    "repo": "Aider-AI/aider",
+    "sha": "5dc9490bb35f9729ef2c95d00a19ccd30c26339c",
+    "path": "aider/coders/base_coder.py",
+    "excerpts": [
+      {
+        "start": 932,
+        "end": 950,
+        "lines": [
+          "932:         while message:",
+          "933:             self.reflected_message = None",
+          "934:             list(self.send_message(message))",
+          "935: ",
+          "936:             if not self.reflected_message:",
+          "937:                 break",
+          "938: ",
+          "939:             if self.num_reflections >= self.max_reflections:",
+          "940:                 self.io.tool_warning(f\"Only {self.max_reflections} reflections allowed, stopping.\")",
+          "941:                 return",
+          "942: ",
+          "943:             self.num_reflections += 1",
+          "944:             message = self.reflected_message",
+          "945: ",
+          "946:     def check_and_open_urls(self, exc, friendly_msg=None):",
+          "947:         \"\"\"Check exception for URLs, offer to open in a browser, with user-friendly error msgs.\"\"\"",
+          "948:         text = str(exc)",
+          "949: ",
+          "950:         if friendly_msg:"
+        ]
+      },
+      {
+        "start": 1614,
+        "end": 1627,
+        "lines": [
+          "1614:             ]",
+          "1615: ",
+          "1616:         if edited and self.auto_test:",
+          "1617:             test_errors = self.commands.cmd_test(self.test_cmd)",
+          "1618:             self.test_outcome = not test_errors",
+          "1619:             if test_errors:",
+          "1620:                 ok = self.io.confirm_ask(\"Attempt to fix test errors?\")",
+          "1621:                 if ok:",
+          "1622:                     self.reflected_message = test_errors",
+          "1623:                     return",
+          "1624: ",
+          "1625:     def reply_completed(self):",
+          "1626:         pass",
+          "1627: "
+        ]
+      }
+    ]
+  },
+  "AutoGen_capture_inj": {
+    "repo": "microsoft/autogen",
+    "sha": "8390985108cb1e3881f5f7297765758d8ad2540c",
+    "path": "python/packages/autogen-agentchat/src/autogen_agentchat/agents/_assistant_agent.py",
+    "excerpts": [
+      {
+        "start": 1236,
+        "end": 1244,
+        "lines": [
+          "1236:                 content=exec_results,",
+          "1237:                 source=agent_name,",
+          "1238:             )",
+          "1239:             event_logger.debug(tool_call_result_msg)",
+          "1240:             await model_context.add_message(FunctionExecutionResultMessage(content=exec_results))",
+          "1241:             inner_messages.append(tool_call_result_msg)",
+          "1242:             yield tool_call_result_msg",
+          "1243: ",
+          "1244:             # STEP 4C: Check for handoff"
+        ]
+      },
+      {
+        "start": 1546,
+        "end": 1562,
+        "lines": [
+          "1546:         try:",
+          "1547:             arguments = json.loads(tool_call.arguments)",
+          "1548:         except json.JSONDecodeError as e:",
+          "1549:             return (",
+          "1550:                 tool_call,",
+          "1551:                 FunctionExecutionResult(",
+          "1552:                     content=f\"Error: {e}\",",
+          "1553:                     call_id=tool_call.id,",
+          "1554:                     is_error=True,",
+          "1555:                     name=tool_call.name,",
+          "1556:                 ),",
+          "1557:             )",
+          "1558: ",
+          "1559:         # Check if the tool call is a handoff.",
+          "1560:         # TODO: consider creating a combined workbench to handle both handoff and normal tools.",
+          "1561:         for handoff_tool in handoff_tools:",
+          "1562:             if tool_call.name == handoff_tool.name:"
+        ]
+      }
+    ]
+  },
+  "LangGraph_capture_inj": {
+    "repo": "langchain-ai/langgraph",
+    "sha": "c6335a4255dc1d8abc25a7677f9c072c7ab27b9c",
+    "path": "libs/prebuilt/langgraph/prebuilt/tool_node.py",
+    "excerpts": [
+      {
+        "start": 122,
+        "end": 129,
+        "lines": [
+          "122: INVALID_TOOL_NAME_ERROR_TEMPLATE = (",
+          "123:     \"Error: {requested_tool} is not a valid tool, try one of [{available_tools}].\"",
+          "124: )",
+          "125: TOOL_CALL_ERROR_TEMPLATE = \"Error: {error}\\n Please fix your mistakes.\"",
+          "126: TOOL_EXECUTION_ERROR_TEMPLATE = (",
+          "127:     \"Error executing tool '{tool_name}' with kwargs {tool_kwargs} with error:\\n\"",
+          "128:     \" {error}\\n\"",
+          "129:     \" Please fix the error and try again.\""
+        ]
+      },
+      {
+        "start": 449,
+        "end": 456,
+        "lines": [
+          "449:     if isinstance(flag, (bool, tuple)) or (",
+          "450:         isinstance(flag, type) and issubclass(flag, Exception)",
+          "451:     ):",
+          "452:         content = TOOL_CALL_ERROR_TEMPLATE.format(error=repr(e))",
+          "453:     elif isinstance(flag, str):",
+          "454:         content = flag",
+          "455:     elif callable(flag):",
+          "456:         content = flag(e)  # type: ignore [assignment, call-arg]"
+        ]
+      },
+      {
+        "start": 1035,
+        "end": 1044,
+        "lines": [
+          "1035: ",
+          "1036:             # Error is handled - create error ToolMessage",
+          "1037:             content = _handle_tool_error(e, flag=self._handle_tool_errors)",
+          "1038:             return ToolMessage(",
+          "1039:                 content=content,",
+          "1040:                 name=call[\"name\"],",
+          "1041:                 tool_call_id=call[\"id\"],",
+          "1042:                 status=\"error\",",
+          "1043:             )",
+          "1044: "
+        ]
+      }
+    ]
+  }
+}

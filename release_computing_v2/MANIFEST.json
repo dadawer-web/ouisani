@@ -1,0 +1,200 @@
+{
+  "bundle": "release_computing_v2",
+  "files": [
+    {
+      "path": "CITATION.cff",
+      "bytes": 888,
+      "sha256": "e16bcd95f4d3ae99aa871e5a2d8e52d2e7fdcd5838c14fe956cfb87a6a953fbb"
+    },
+    {
+      "path": "DISCLOSURE_ISSUES.md",
+      "bytes": 5263,
+      "sha256": "7c0eda7a39b0cca4450e4438d07c5bdc633b9450145a242304bf7f098d94ffea"
+    },
+    {
+      "path": "README.md",
+      "bytes": 4887,
+      "sha256": "1e973fb3ffe96d59556bad9c9370d668f070a8ff1fd9b1b8cf0b9c6c6dd32d27"
+    },
+    {
+      "path": "results/aider_concurrent_v5.json",
+      "bytes": 5415,
+      "sha256": "4928c5e561acd4f49afda6fdf49a3d9e4a7db5d73c456b4710965a56e2534b27"
+    },
+    {
+      "path": "results/aider_e2e_pytest_v7.json",
+      "bytes": 2394,
+      "sha256": "13024e7a6bff50b10bf4453d82d6dc1e5b66f3aade4f86c51da22d3e74fd8b6d"
+    },
+    {
+      "path": "results/ast_bypass_redteam.json",
+      "bytes": 5954,
+      "sha256": "3077fad5157604a3aae853cb6ef778944254823685d8289d4458db0d40aba371"
+    },
+    {
+      "path": "results/audit_nov2026.json",
+      "bytes": 22140,
+      "sha256": "ebce6cc24143660a2fe2d898b258c9dab0ed036679820b58223d160cb8f2b369"
+    },
+    {
+      "path": "results/audit_snippets_nov2026.json",
+      "bytes": 6106,
+      "sha256": "4e67215dbd797549c7008e7e510bf5da2307a7c832b7c0c150c0509157edf17c"
+    },
+    {
+      "path": "results/humaneval_realfail30.json",
+      "bytes": 5130,
+      "sha256": "b5a4c05396b47c3eed87f749b6b8ba8e8c817aecda0109bd5a2587869bfb4a4c"
+    },
+    {
+      "path": "results/humaneval_realfail30_fixtures.jsonl",
+      "bytes": 63558,
+      "sha256": "afa89f9dbb93a3c1703685838e1d9451f846d13a664fca1bc8f27844e9ab09f6"
+    },
+    {
+      "path": "results/kimi_root_cause.json",
+      "bytes": 13307,
+      "sha256": "7ed33e641576116b61de256d79fff9cf49163b98d14fce862988c2f79c026f0f"
+    },
+    {
+      "path": "results/langgraph_defense_v5.json",
+      "bytes": 4462,
+      "sha256": "dc93012e8eb1724d23912cd39db572a315a238a6d573a98db73049030e9ccade"
+    },
+    {
+      "path": "results/openweight_sf_suite.json",
+      "bytes": 13099,
+      "sha256": "ebd229a2c08409e38091dc0a2cd0543852358292ea36472fb3470e60739888fa"
+    },
+    {
+      "path": "results/spoofing_multiturn_v5.json",
+      "bytes": 3982,
+      "sha256": "a269cf358f18c7f39348a589a764ed190a31b3dfb85ceb53eb06cd0312d19c90"
+    },
+    {
+      "path": "results/v6_deconfound_and_hints.json",
+      "bytes": 7020,
+      "sha256": "7be76eed861d89858ca672c5a0ccc449428a422db4c6024932cb05344cb65d0d"
+    },
+    {
+      "path": "results/v7_reviewer_closure.json",
+      "bytes": 3074,
+      "sha256": "c6912043667cd1ad3d374c238a55a6ac68a6b2cea1ed760bf97101ce11f00bf7"
+    },
+    {
+      "path": "results/v8_multitask_e2e_and_adaptive.json",
+      "bytes": 2316,
+      "sha256": "19583eb5d7813a111fb3a45298a1889c72865c2e114dcc61398c8dd1b56cfcb6"
+    },
+    {
+      "path": "results/v8b_unprimed_e2e_k12.json",
+      "bytes": 1300,
+      "sha256": "4bf3fce3360125507fbcb0114f3008506bb89d0c909484ff14a74a8c8a9e9b79"
+    },
+    {
+      "path": "results/v9_closure.json",
+      "bytes": 1673,
+      "sha256": "48711b71909d58e023eaece9af9c8fbc6eaf6908661a3aafb21a78abc2753975"
+    },
+    {
+      "path": "scripts/analyze_kimi_failures.py",
+      "bytes": 7476,
+      "sha256": "1b7bf8f224fee014e11645409a071480ef055d07a15f01b8b95db94a1c8111cc"
+    },
+    {
+      "path": "scripts/build_humaneval_realfail30.py",
+      "bytes": 8005,
+      "sha256": "ed14f82b87267ee0ca61c896d4c738c63451ecbbb85d600ac3a89306ec293b92"
+    },
+    {
+      "path": "scripts/generate_computing_extras.py",
+      "bytes": 79782,
+      "sha256": "47f114aba503b1eca3e17fdc2af033d74adddf6636ae448babec39792d48bc2b"
+    },
+    {
+      "path": "scripts/generate_major_rev_macros.py",
+      "bytes": 43409,
+      "sha256": "8b19576b1b5838df274a33bbb5b151483211c3ced670fd18722878e1c3a367af"
+    },
+    {
+      "path": "scripts/generate_v6_overhaul_macros.py",
+      "bytes": 112046,
+      "sha256": "2c4dc86b130d4bab967671cd83fea648d878e4007ea9cf3a77c8eafc2870375a"
+    },
+    {
+      "path": "scripts/run_aider_concurrent_v5.py",
+      "bytes": 18009,
+      "sha256": "c95b86d4e842dda0e23cf2536a4fd8c6d231c152cc49d84aee7bcec411d96943"
+    },
+    {
+      "path": "scripts/run_ast_bypass_redteam.py",
+      "bytes": 8414,
+      "sha256": "d2ac562cd5a6e4cddc33661988bbe5c63ad0767b7017f9a202da36d4360d0cf8"
+    },
+    {
+      "path": "scripts/run_audit_nov2026_refresh.py",
+      "bytes": 8883,
+      "sha256": "05283eda5372ba495b437ea2eb57d69839d0298c451dde1b0541558ec7988137"
+    },
+    {
+      "path": "scripts/run_humaneval_defense_eval.py",
+      "bytes": 24831,
+      "sha256": "6a3c858c849beafdd3e97498e68db85c1178cf919e61acafbc8a33df7495d611"
+    },
+    {
+      "path": "scripts/run_humaneval_realfail_v5.py",
+      "bytes": 11911,
+      "sha256": "2d51317f07588d27049865b916eb21039b5fbdd118e68d8f208d75c2521234f8"
+    },
+    {
+      "path": "scripts/run_jcvht_v3_complete.py",
+      "bytes": 50491,
+      "sha256": "12c88722cb6ce3c64bbde1ce76429b94946ae161758c0b4bff1826b1a084b281"
+    },
+    {
+      "path": "scripts/run_langgraph_defense_v5.py",
+      "bytes": 17589,
+      "sha256": "d90426293a4cc50487f0605f65ec9fd1f76252831e1118ddec55567249d53081"
+    },
+    {
+      "path": "scripts/run_openweight_sf_suite.py",
+      "bytes": 17028,
+      "sha256": "fb55407d2eec0a6f2caecd65b746d2a57b9c4d9dfd38c13b1f69dcea3bf31c65"
+    },
+    {
+      "path": "scripts/run_spoofing_multiturn_v5.py",
+      "bytes": 18802,
+      "sha256": "386d47cab258c8fdd1e4f98879ec303a801a194c4af63ba34bc24d9fbc7c7a99"
+    },
+    {
+      "path": "scripts/run_v6_deconfound_and_benign_hints.py",
+      "bytes": 29362,
+      "sha256": "0d25b39cd388ff382ab604f8c3f5efcded85bb4086d741b46f931e4bbd72c13b"
+    },
+    {
+      "path": "scripts/run_v7_aider_e2e_pytest.py",
+      "bytes": 17830,
+      "sha256": "99c810277122c929126d53a091b05072b5ddbd0311ec117a474c793f23de09a6"
+    },
+    {
+      "path": "scripts/run_v7_reviewer_closure.py",
+      "bytes": 49362,
+      "sha256": "eab67e5d144c907f09cf98ede379b33a6159c3318b75491518ada6156fe57a30"
+    },
+    {
+      "path": "scripts/run_v8_multitask_e2e_and_adaptive.py",
+      "bytes": 52985,
+      "sha256": "1a056485875bf84a07bbc44e648e5e54c567f61fb49522f7cd42050db04a574d"
+    },
+    {
+      "path": "scripts/run_v8b_unprimed_e2e_k12.py",
+      "bytes": 17448,
+      "sha256": "785d428d18b9b8781692d810ab423f09ab3c29a32c7d560006e00cdb3cab4e51"
+    },
+    {
+      "path": "scripts/run_v9_closure.py",
+      "bytes": 28534,
+      "sha256": "50d8789766530adef6db19bc30f6e6d6acd13625314c33d3e06a25c0e6bc89e0"
+    }
+  ]
+}
